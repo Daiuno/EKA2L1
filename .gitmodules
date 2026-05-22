@@ -21,7 +21,7 @@
 	url = https://github.com/EKA2L1/dynarmic
 [submodule "src/external/fmt"]
 	path = src/external/fmt
-	url = https://github.com/fmtlib/fmt
+	url = https://github.com/Daiuno/EKA2L1-fmt.git
 [submodule "src/external/microprofile"]
 	path = src/external/microprofile
 	url = https://github.com/jonasmr/microprofile/
@@ -42,7 +42,7 @@
 	url = https://github.com/kinetiknz/cubeb
 [submodule "src/external/ffmpeg"]
 	path = src/external/ffmpeg
-	url = https://github.com/eka2l1/ffmpeg
+	url = https://github.com/Daiuno/EKA2L1-ffmpeg.git
 [submodule "src/external/luajit"]
 	path = src/external/luajit
 	url = https://github.com/luajit/luajit
@@ -93,7 +93,7 @@
 	url = https://github.com/bshoshany/thread-pool
 [submodule "src/external/luajit-cmake"]
 	path = src/external/luajit-cmake
-	url = https://github.com/zhaozg/luajit-cmake
+	url = https://github.com/Daiuno/EKA2L1-luajit-cmake.git
 [submodule "src/external/ext-boost"]
 	path = src/external/ext-boost
 	url = https://github.com/yuzu-mirror/ext-boost
@@ -103,3 +103,7 @@
 [submodule "src/external/freetype"]
 	path = src/external/freetype
 	url = https://github.com/freetype/freetype
+[submodule "libretro/libretro-common"]
+	path = libretro/libretro-common
+	url = https://github.com/Daiuno/libretro-common.git
+	branch = master

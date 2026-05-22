@@ -297,11 +297,12 @@ namespace eka2l1::common {
 
         std::uint32_t allocated_count = 0;
 
-        while (start_bit < end_bit) {
+        while (start_bit <= end_bit) {
             const std::int32_t next_end_bit = static_cast<std::int32_t>(common::min<std::uint32_t>((((start_bit + 32) >> 5) << 5) - 1, end_bit));
             const std::int32_t ext_count = (next_end_bit - start_bit + 1);
+            const std::uint32_t mask = ext_count >= 32 ? 0xFFFFFFFFU : ((1U << ext_count) - 1);
 
-            std::uint32_t word_to_scan = (~words_[start_bit >> 5] >> (31 - (next_end_bit & 31))) & ((1 << ext_count) - 1);
+            std::uint32_t word_to_scan = (~words_[start_bit >> 5] >> (31 - (next_end_bit & 31))) & mask;
             allocated_count += number_of_set_bits(word_to_scan);
 
             start_bit = next_end_bit + 1;

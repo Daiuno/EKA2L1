@@ -48,8 +48,10 @@ namespace eka2l1::mem {
                 (top_ - top_page_off) << control_->page_size_bits_);
         } else if (top_page_off > top_) {
             // We must commit more memory
-            commit(static_cast<vm_address>(top_ << control_->page_size_bits_),
-                (top_page_off - top_) << control_->page_size_bits_);
+            if (commit(static_cast<vm_address>(top_ << control_->page_size_bits_),
+                    (top_page_off - top_) << control_->page_size_bits_) == 0) {
+                return false;
+            }
         }
 
         top_ = static_cast<vm_address>(top_page_off);
@@ -63,8 +65,10 @@ namespace eka2l1::mem {
                     (bottom_page_off - bottom_) << control_->page_size_bits_);
             } else if (bottom_page_off < bottom_) {
                 // We must commit more memory
-                commit(static_cast<vm_address>(bottom_page_off << control_->page_size_bits_),
-                    (bottom_ - bottom_page_off) << control_->page_size_bits_);
+                if (commit(static_cast<vm_address>(bottom_page_off << control_->page_size_bits_),
+                        (bottom_ - bottom_page_off) << control_->page_size_bits_) == 0) {
+                    return false;
+                }
             }
 
             bottom_ = static_cast<vm_address>(bottom_page_off);

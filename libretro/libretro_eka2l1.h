@@ -1,0 +1,274 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * EKA2L1 libretro core — Symbian-specific extension API.
+ *
+ * Plain-C header consumed by a custom RetroArch frontend (or any libretro
+ * frontend that knows about this core). All symbols are exported with the
+ * "retro_eka2l1_" prefix so they NEVER collide with vanilla libretro.h —
+ * `libretro.h` itself is shipped untouched from the upstream
+ *   https://github.com/Daiuno/libretro-common.git (master)
+ * submodule.
+ *
+ * Lifecycle / automatic engine bootstrap:
+ *   Most `retro_eka2l1_*` helpers need a running EKA2L1 engine (kernel +
+ *   AppList server, package manager, …). You do NOT have to call
+ *   `retro_load_game` first to query apps:
+ *
+ *   - Before each extension call the core checks whether the engine is up.
+ *   - If not, it performs a lightweight temporary boot (stage one + stage two,
+ *     no GL context required), runs your request, then tears the session back
+ *     down when the call returns — unless `retro_load_game` is already active
+ *     or `retro_eka2l1_launch_app` succeeded (those keep the engine alive).
+ *
+ *   Prerequisites (pick one):
+ *     1. `retro_set_environment` + `retro_init`  (fills save/system dirs), or
+ *     2. `retro_eka2l1_set_storage_paths(system_dir, save_dir)` when you only
+ *        `dlopen` the core for a settings screen.
+ *
+ *   Typical flow:
+ *     retro_init();
+ *     retro_eka2l1_get_apps(&n);          // auto-bootstraps, then shuts down
+ *     retro_load_game("uid:0x12345678");   // or uid://0x12345678
+ *
+ *   3. `retro_load_game(path)` either:
+ *        - takes a regular `.sis|.n-gage|.app` path → install + autorun the
+ *          entry app, OR
+ *        - takes a synthetic path:
+ *            `uid:0x10208BAB`        → run an already-installed app by UID.
+ *            `pkg:/abs/path.sis`     → install + run.
+ *            `ngage:/abs/path`       → run an N-Gage game folder.
+ *
+ * Threading: all helpers run on the libretro thread (i.e. the thread that
+ * called `retro_run` last). Do not call them from a different thread.
+ *
+ * Memory ownership: every list helper returns POD arrays owned by the core.
+ * Pointers stay valid until the next call to the SAME helper, or until
+ * `retro_deinit`. Frontend MUST copy out strings it wants to keep.
+ *
+ * Error model: most helpers return `bool` (`true` on success). Detailed
+ * status codes are exposed as `retro_eka2l1_*_error` enums.
+ */
+
+#ifndef LIBRETRO_EKA2L1_H
+#define LIBRETRO_EKA2L1_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifndef LIBRETRO_EKA2L1_API
+#  if defined(_WIN32) && !defined(__GNUC__)
+#    define LIBRETRO_EKA2L1_API __declspec(dllexport)
+#  else
+#    define LIBRETRO_EKA2L1_API __attribute__((visibility("default")))
+#  endif
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ===========================================================================
+ * Versioning
+ * ===========================================================================
+ * Bump every time the ABI changes. A frontend should call
+ * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
+ * returned integer.
+ */
+#define RETRO_EKA2L1_EXTENSION_VERSION 1
+
+LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
+
+/* ===========================================================================
+ * Storage layout
+ * ===========================================================================
+ * Layout matches standalone EKA2L1 (Android working directory + `data/`):
+ *
+ *   <emulator_dir>/          e.g. `…/Documents/EKA2L1`  (config.yml, compat/, resources/)
+ *     data/                  engine storage (`cfg.storage`, same as Android)
+ *       devices.yml
+ *       drives/{c,d,e,z}/    firmware Z: under drives/z/
+ *       roms/<fw_code>/SYM.ROM
+ *       j2me/applist.db      created on first J2ME use if missing
+ *
+ * `retro_eka2l1_set_storage_paths(system_dir, save_dir)`:
+ *   - save_dir  — **emulator working directory** (same as Android
+ *                 `Emulator.getEmulatorDir()`, e.g. `…/Documents/EKA2L1`).
+ *                 The core resolves `save_dir/data/` as the engine storage
+ *                 root. You may also pass `…/EKA2L1/data` directly.
+ *   - system_dir — RetroArch "system" directory; used only when save_dir is
+ *                  NULL/empty (shared assets, core databases).
+ *
+ * `retro_eka2l1_get_storage_dir()` returns the resolved `…/data/` root.
+ */
+LIBRETRO_EKA2L1_API void retro_eka2l1_set_storage_paths(const char *system_dir,
+                                                        const char *save_dir);
+
+LIBRETRO_EKA2L1_API const char *retro_eka2l1_get_storage_dir(void);
+
+/* ===========================================================================
+ * Devices (installed Symbian firmwares)
+ * ===========================================================================
+ * Mirrors `eka2l1::device` / `device_manager`. A "device" is a single
+ * installed firmware (= what Android's Device List shows). The user must
+ * have at least one device installed before any game can boot.
+ *
+ * The `epoc_version` field is the raw `eka2l1::epocver` enum value, useful
+ * for the frontend to filter compatible games (e.g. S60v1 vs S60v5 etc.).
+ */
+typedef struct retro_eka2l1_device_entry {
+    uint32_t index;          /* position inside device_manager */
+    uint32_t epoc_version;   /* eka2l1::epocver as raw integer */
+    uint32_t machine_uid;    /* Symbian machine UID */
+    const char *firmware_code; /* e.g. "RM-356", "RM-237" */
+    const char *manufacturer;  /* e.g. "Nokia" */
+    const char *model;         /* human-readable model name */
+} retro_eka2l1_device_entry;
+
+/* Fills `*out_count` with the number of devices and returns a pointer to an
+ * array of `retro_eka2l1_device_entry`. Returns NULL and *out_count = 0 if
+ * the engine has not yet been initialised or there are no devices.
+ */
+LIBRETRO_EKA2L1_API const retro_eka2l1_device_entry *
+retro_eka2l1_get_devices(uint32_t *out_count);
+
+LIBRETRO_EKA2L1_API uint32_t retro_eka2l1_get_current_device(void);
+
+/* Returns true if the index is in range and the switch succeeded.
+ * `permanent = true` writes the choice back to disk (config.yml).
+ */
+LIBRETRO_EKA2L1_API bool retro_eka2l1_set_current_device(uint32_t index, bool permanent);
+
+/* Re-walks `<storage>/drives/z/` to pick up new devices (e.g. just installed
+ * via `retro_eka2l1_install_rom`).
+ */
+LIBRETRO_EKA2L1_API void retro_eka2l1_rescan_devices(void);
+
+/* ===========================================================================
+ * Apps (launchable applications from the AppList server)
+ * ===========================================================================
+ * Mirrors `applist_server::get_registerations()` + the Android
+ * `launcher::get_apps()` filter (hidden flag, system-app filter).
+ *
+ * `drive_letter` is the lowercase drive letter on which the app is
+ * resident (c/d/e/z/...). `is_system_app == true` for `Z:` apps below the
+ * 0x10300000 UID watermark — handy for hiding firmware shells.
+ */
+typedef struct retro_eka2l1_app_entry {
+    uint32_t uid;
+    const char *short_caption; /* UTF-8, may be empty */
+    const char *long_caption;  /* UTF-8 */
+    char drive_letter;
+    bool is_system_app;
+    bool is_hidden;            /* `caps.is_hidden`, surfaced for completeness */
+} retro_eka2l1_app_entry;
+
+LIBRETRO_EKA2L1_API const retro_eka2l1_app_entry *
+retro_eka2l1_get_apps(uint32_t *out_count);
+
+/* ===========================================================================
+ * Packages (installed user .sis / .n-gage packages)
+ * ===========================================================================
+ * Mirrors `manager::packages` enumeration (only removable user packages).
+ * Use this for "Manage installed games" UI, not for the launcher.
+ */
+typedef struct retro_eka2l1_package_entry {
+    uint32_t uid;
+    int32_t index;             /* augmentation index */
+    const char *package_name;  /* UTF-8 */
+    const char *vendor_name;   /* UTF-8 */
+} retro_eka2l1_package_entry;
+
+LIBRETRO_EKA2L1_API const retro_eka2l1_package_entry *
+retro_eka2l1_get_packages(uint32_t *out_count);
+
+LIBRETRO_EKA2L1_API bool retro_eka2l1_uninstall_package(uint32_t uid, int32_t index);
+
+/* ===========================================================================
+ * Installation primitives
+ * ===========================================================================
+ * These map 1:1 onto `system/installation/{rpkg,firmware}.h` +
+ * `package::manager::install_package` / `system::install_ngage_game_card`.
+ *
+ * Error codes mirror `device_installation_error` and
+ * `package::installation_result` so a frontend that knows the engine can
+ * pretty-print specific failures.
+ */
+enum retro_eka2l1_install_error {
+    RETRO_EKA2L1_INSTALL_OK                       = 0,
+    RETRO_EKA2L1_INSTALL_NOT_EXIST                = 1,
+    RETRO_EKA2L1_INSTALL_INSUFFICIENT             = 2,
+    RETRO_EKA2L1_INSTALL_RPKG_CORRUPT             = 3,
+    RETRO_EKA2L1_INSTALL_DETERMINE_PRODUCT_FAIL   = 4,
+    RETRO_EKA2L1_INSTALL_ALREADY_EXIST            = 5,
+    RETRO_EKA2L1_INSTALL_GENERAL_FAILURE          = 6,
+    RETRO_EKA2L1_INSTALL_ROM_FAIL_TO_COPY         = 7,
+    RETRO_EKA2L1_INSTALL_VPL_FILE_INVALID         = 8,
+    RETRO_EKA2L1_INSTALL_ROFS_CORRUPT             = 9,
+    RETRO_EKA2L1_INSTALL_ROM_FILE_CORRUPT         = 10,
+    RETRO_EKA2L1_INSTALL_FPSX_CORRUPT             = 11,
+    RETRO_EKA2L1_INSTALL_ABORTED                  = 50,
+    RETRO_EKA2L1_INSTALL_INVALID_PACKAGE          = 51,
+    RETRO_EKA2L1_INSTALL_NOT_INITIALISED          = 90,
+    RETRO_EKA2L1_INSTALL_UNKNOWN                  = 99
+};
+
+/* Returns true if the ROM image at `rom_path` is one of the formats that
+ * cannot be installed standalone (S60 v3+ that needs an external RPKG dump).
+ *
+ * Concretely this wraps `eka2l1::loader::should_install_requires_additional_rpkg`.
+ */
+LIBRETRO_EKA2L1_API bool retro_eka2l1_rom_needs_rpkg(const char *rom_path);
+
+/* Installs a Symbian firmware. The semantics follow the Android launcher:
+ *
+ *   - If `rom_path` is a self-contained image (S60v1, S60v2, S60v5 .vpl,
+ *     Belle .fpsx) → pass it as `rom_path` and leave `rpkg_path = NULL`.
+ *     We invoke `eka2l1::install_firmware(...)`.
+ *
+ *   - If `rom_path` is a raw `SYM.ROM` from a phone dump (S60v3 FP1/FP2)
+ *     `retro_eka2l1_rom_needs_rpkg(rom_path)` will return true. The frontend
+ *     must then pass an RPKG file via `rpkg_path`; the core calls
+ *     `eka2l1::loader::install_rpkg(rpkg_path)` and then drops the ROM under
+ *     `<storage>/roms/<firmware_code>/SYM.ROM`.
+ *
+ *   - If `rom_path` is NULL and `rpkg_path` is set → install just the RPKG
+ *     (uncommon, but exposed for symmetry with the Android dialog).
+ */
+LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
+retro_eka2l1_install_rom(const char *rom_path, const char *rpkg_path);
+
+/* Install a .sis / .sisx user package onto the configured install drive
+ * (E: on regular phones, D: on S80). */
+LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
+retro_eka2l1_install_app(const char *sis_path);
+
+/* Install an N-Gage 2.0 game card (folder containing the extracted card). */
+LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
+retro_eka2l1_install_ngage_game(const char *folder_path);
+
+/* ===========================================================================
+ * App-launch helpers
+ * ===========================================================================
+ * `retro_load_game` already accepts these synthetic paths (see comment at
+ * top of file), but exposing the operations directly lets a frontend implement
+ * one-tap launch from its own UI without crafting a path. Both calls must be
+ * issued AFTER `retro_load_game` has succeeded once (i.e. the GL context is
+ * up and stage_two boot is done). They return `false` if the engine isn't
+ * ready or if the UID is not present in the AppList.
+ */
+LIBRETRO_EKA2L1_API bool retro_eka2l1_launch_app(uint32_t uid);
+
+/* ===========================================================================
+ * Misc helpers
+ * ===========================================================================
+ * `retro_eka2l1_get_engine_version()` returns a static "x.y.z-git" string
+ * for the underlying EKA2L1 engine. Useful for "About" screens.
+ */
+LIBRETRO_EKA2L1_API const char *retro_eka2l1_get_engine_version(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* LIBRETRO_EKA2L1_H */

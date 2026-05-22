@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# EKA2L1 iOS Libretro Framework Build Script
+#
+# Produces:
+#   build/ios-arm64-libretro/eka2l1.libretro.framework
+# containing an ad-hoc signed arm64 dylib with `install_name` rewritten to
+# the framework-relative path so RetroArch-iOS can load it directly.
+#
+# Requirements:
+#   - macOS host with the Xcode command-line tools (clang, codesign, install_name_tool)
+#   - CMake 3.22+
+#   - An iPhoneOS SDK visible to `xcrun --sdk iphoneos --show-sdk-path`
+#   - python3 (used by EKA2L1's build system for resource generation)
+#   - curl + tar (needed only on the first run, to fetch the FFmpeg source)
+
+set -euo pipefail
+
+BUILD_DIR="build/ios-arm64-libretro"
+FRAMEWORK_NAME="eka2l1.libretro.framework"
+TARGET_BINARY="eka2l1.libretro"
+# libretro-super core-info convention: <corename>_libretro.info. Placed
+# alongside the framework so a packaging step can copy framework + info to
+# RetroArch's cores/ + info/ directories.
+INFO_NAME="eka2l1_libretro.info"
+
+echo "================================================"
+echo "  EKA2L1 iOS Libretro Core Build Script"
+echo "================================================"
+
+mkdir -p "$BUILD_DIR"
+
+# -----------------------------------------------------------------------------
+# Step 0 — Submodule sync.
+#
+# libretro-common is consumed as a clean upstream submodule
+# (https://github.com/Daiuno/libretro-common.git, master). EKA2L1 has plenty
+# of other submodules (dynarmic, capstone, fmt, yaml-cpp, ...) that the
+# standalone build expects too; one shallow init handles everything.
+# -----------------------------------------------------------------------------
+echo "[0/6] Syncing git submodules (libretro-common + EKA2L1 externals)..."
+if [ -d ".git" ] || [ -f ".git" ]; then
+    git submodule update --init --recursive --depth 1 libretro/libretro-common \
+        || git submodule update --init --recursive libretro/libretro-common
+    # The rest of EKA2L1's externals are mandatory but slow on a clean clone.
+    # We only force-update the libretro-common one — leave the others to
+    # whatever the user already initialised manually (e.g. via CONTRIBUTING).
+fi
+
+# -----------------------------------------------------------------------------
+# Step 1 — Pre-build FFmpeg for iOS arm64.
+#
+# EKA2L1 vendors FFmpeg as prebuilt static archives, but only for Windows,
+# macOS-x86_64 and Android. Our iOS path picks the libs up from
+# ${BUILD_DIR}/external/ffmpeg/lib so we generate them here first.
+# -----------------------------------------------------------------------------
+echo "[1/6] Building FFmpeg for iOS (cached if present)..."
+bash libretro/build_ffmpeg_ios.sh "$(pwd)/$BUILD_DIR"
+
+# -----------------------------------------------------------------------------
+# Step 2 — CMake configure.
+# -----------------------------------------------------------------------------
+echo "[2/6] Configuring CMake..."
+SCRIPTING_CMAKE=ON
+case "${EKA2L1_IOS_DISABLE_SCRIPTING:-0}" in
+    1|ON|on|YES|yes|TRUE|true)
+        SCRIPTING_CMAKE=OFF
+        ;;
+esac
+LUAJIT_JIT_CMAKE=ON
+case "${EKA2L1_IOS_DISABLE_LUAJIT_JIT:-0}" in
+    1|ON|on|YES|yes|TRUE|true)
+        LUAJIT_JIT_CMAKE=OFF
+        ;;
+esac
+if [ "$SCRIPTING_CMAKE" != "ON" ]; then
+    LUAJIT_JIT_CMAKE=OFF
+fi
+echo "      Lua scripting: $SCRIPTING_CMAKE (default ON; set EKA2L1_IOS_DISABLE_SCRIPTING=1 to disable)"
+echo "      LuaJIT JIT capability: $LUAJIT_JIT_CMAKE (runtime follows eka2l1_cpu_backend; set EKA2L1_IOS_DISABLE_LUAJIT_JIT=1 to compile it out)"
+cmake \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake \
+    -DLIBRETRO=ON \
+    -DLIBRETRO_ENABLE_SCRIPTING="$SCRIPTING_CMAKE" \
+    -DLIBRETRO_IOS_ENABLE_LUAJIT_JIT="$LUAJIT_JIT_CMAKE" \
+    -DEKA2L1_BUILD_TOOLS=OFF \
+    -DEKA2L1_BUILD_TESTS=OFF \
+    -DEKA2L1_ENABLE_SCRIPTING_ABILITY="$SCRIPTING_CMAKE" \
+    -DEKA2L1_BUILD_PATCH=OFF \
+    . -B"$BUILD_DIR"
+
+# -----------------------------------------------------------------------------
+# Step 3 — Build.
+# -----------------------------------------------------------------------------
+echo "[3/6] Compiling eka2l1_libretro..."
+CPU_COUNT=$(sysctl -n hw.ncpu)
+cmake --build "$BUILD_DIR" --target eka2l1_libretro --config Release -j"$CPU_COUNT"
+
+# -----------------------------------------------------------------------------
+# Step 4 — Locate the produced dylib.
+# -----------------------------------------------------------------------------
+DYLIB="$BUILD_DIR/lib/eka2l1_libretro.dylib"
+if [ ! -f "$DYLIB" ]; then
+    echo "ERROR: expected output not found at $DYLIB"
+    echo "Searching for any produced dylib:"
+    find "$BUILD_DIR" -name "*eka2l1*.dylib" -o -name "*eka2l1*.so" || true
+    exit 1
+fi
+
+# -----------------------------------------------------------------------------
+# Step 5 — Assemble the .framework bundle (iOS flat layout).
+# -----------------------------------------------------------------------------
+echo "[4/6] Packaging $FRAMEWORK_NAME..."
+FRAMEWORK_DIR="$BUILD_DIR/$FRAMEWORK_NAME"
+rm -rf "$FRAMEWORK_DIR"
+mkdir -p "$FRAMEWORK_DIR"
+
+cp "$DYLIB" "$FRAMEWORK_DIR/$TARGET_BINARY"
+install_name_tool -id "@rpath/$FRAMEWORK_NAME/$TARGET_BINARY" "$FRAMEWORK_DIR/$TARGET_BINARY"
+
+# Bundle the runtime resources the core looks up via dladdr() at boot:
+#   - compat/      (yaml device profiles)
+#   - patch/       (compiled Symbian DLL replacements)
+#   - scripts/     (Lua compatibility scripts; copied for Android layout parity)
+#   - Assets/      (default GL shaders + MIDI banks)
+#
+# IMPORTANT: the data folder is named `Assets/` (capitalised, distinct from
+# `Resources/`) and NOT `resources/`. On a case-insensitive HFS+/APFS volume,
+# a lowercase `resources/` collides with the macOS framework convention
+# `Resources/`, causing `codesign` to switch from iOS flat-bundle rules to
+# macOS framework rules (^Resources/, ^Frameworks/, ^MacOS/ ...). iOS-26
+# installd then refuses the bundle with the misleading
+#   MIInstallerErrorDomain Code=35
+#   "Failed to load Info.plist from bundle"
+# error because the signing manifest contradicts CFBundlePackageType=FMWK +
+# CFBundleSupportedPlatforms=iPhoneOS. libretro_paths.cpp:bootstrap_storage()
+# knows about this rename and reads from `Assets/` while still seeding the
+# runtime `storage_dir/resources/` directory the engine expects.
+#
+# `LIBRETRO=ON` disables EKA2L1's Symbian patch build, so prefer already-built
+# patch payloads from the CMake build tree and fall back to the Android runtime
+# payload when present.
+echo "[4.5/6] Bundling runtime resources..."
+if [ -d "miscs/compat" ]; then
+    rm -rf "$FRAMEWORK_DIR/compat"
+    cp -R "miscs/compat" "$FRAMEWORK_DIR/compat"
+fi
+if [ -d "src/emu/drivers/resources" ]; then
+    rm -rf "$FRAMEWORK_DIR/Assets"
+    cp -R "src/emu/drivers/resources" "$FRAMEWORK_DIR/Assets"
+fi
+if [ -d "$BUILD_DIR/bin/patch" ] && [ -n "$(ls -A "$BUILD_DIR/bin/patch" 2>/dev/null)" ]; then
+    rm -rf "$FRAMEWORK_DIR/patch"
+    cp -R "$BUILD_DIR/bin/patch" "$FRAMEWORK_DIR/patch"
+elif [ -d "EKA2L1_Android/patch" ] && [ -n "$(ls -A "EKA2L1_Android/patch" 2>/dev/null)" ]; then
+    rm -rf "$FRAMEWORK_DIR/patch"
+    cp -R "EKA2L1_Android/patch" "$FRAMEWORK_DIR/patch"
+fi
+if [ ! -d "$FRAMEWORK_DIR/patch" ]; then
+    echo "WARNING: no patch/ payload was bundled. Some Symbian services may rely on patched DLLs." >&2
+elif ! find "$FRAMEWORK_DIR/patch" -iname "*.dll" -print -quit | grep -q .; then
+    echo "WARNING: bundled patch/ contains no .dll files; verify your Android/runtime patch payload." >&2
+fi
+if [ -d "EKA2L1_Android/scripts" ] && [ -n "$(ls -A "EKA2L1_Android/scripts" 2>/dev/null)" ]; then
+    rm -rf "$FRAMEWORK_DIR/scripts"
+    cp -R "EKA2L1_Android/scripts" "$FRAMEWORK_DIR/scripts"
+fi
+
+cat > "$FRAMEWORK_DIR/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>English</string>
+    <key>CFBundleExecutable</key>
+    <string>eka2l1.libretro</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.eka2l1.libretro</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>eka2l1.libretro</string>
+    <key>CFBundlePackageType</key>
+    <string>FMWK</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.0.1</string>
+    <key>CFBundleVersion</key>
+    <string>1.0.0</string>
+    <key>CFBundleSignature</key>
+    <string>????</string>
+    <key>NSPrincipalClass</key>
+    <string></string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>iPhoneOS</string>
+    </array>
+    <key>MinimumOSVersion</key>
+    <string>13.0</string>
+</dict>
+</plist>
+PLIST
+
+# Sanity-check the plist so we never ship a malformed Info.plist (this is
+# the single biggest reason installd rejects an embedded framework with
+# `MIInstallerErrorDomain Code=35 / PackageInspectionFailed`).
+if ! plutil -lint "$FRAMEWORK_DIR/Info.plist"; then
+    echo "Generated Info.plist is malformed!" >&2
+    exit 1
+fi
+
+echo "[5/6] Ad-hoc signing..."
+# Sign the whole bundle (NOT just the binary) so that compat/, Assets/, ...
+# get recorded in _CodeSignature/CodeResources. Matching Vita3K's
+# build_ios_libretro.sh, which produces a framework that installs cleanly
+# on iOS 18 / iOS 26 devices.
+rm -rf "$FRAMEWORK_DIR/_CodeSignature"
+codesign --force --deep --sign - "$FRAMEWORK_DIR"
+
+# -----------------------------------------------------------------------------
+# Step 6 — Emit libretro core-info file next to the framework.
+# -----------------------------------------------------------------------------
+echo "[6/6] Generating $INFO_NAME..."
+INFO_PATH="$BUILD_DIR/$INFO_NAME"
+
+cat > "$INFO_PATH" <<INFO
+# Software Information
+display_name = "Nokia - Symbian / N-Gage (EKA2L1)"
+authors = "EKA2L1 Team"
+supported_extensions = "sis|sisx|n-gage|nge|app"
+corename = "EKA2L1"
+categories = "Emulator"
+license = "GPLv3"
+permissions = ""
+display_version = "0.0.1-git"
+
+# Hardware Information
+manufacturer = "Nokia"
+systemname = "Symbian / N-Gage"
+systemid = "symbian"
+
+# Libretro Features
+database = "Nokia - N-Gage"
+supports_no_game = "false"
+savestate = "false"
+cheats = "false"
+input_descriptors = "true"
+memory_descriptors = "false"
+libretro_saves = "true"
+core_options = "true"
+core_options_version = "2.0"
+load_subsystem = "false"
+hw_render = "true"
+required_hw_api = "OpenGLES >= 3.0"
+needs_fullpath = "true"
+disk_control = "false"
+is_experimental = "true"
+
+# Firmware / BIOS
+firmware_count = 0
+
+notes = "(!) Symbian storage root is the path you pass as save_dir (or via retro_eka2l1_set_storage_paths) — it must already contain drives/, roms/, compat/, etc. (copy from standalone EKA2L1 / Android).|(!) Content path: .sis/.n-gage (install+run) or 'uid:0xXXXXXXXX' (launch installed app).|(!) CPU: dyncom default; dynarmic JIT needs iOS 26+ StikDebug."
+
+description = "Port of the EKA2L1 Symbian OS / N-Gage emulator to libretro. Exposes a Symbian-specific extension surface (retro_eka2l1_*) so a custom RetroArch frontend can enumerate installed devices and apps, install ROM/RPKG/SIS images, and launch apps by UID — matching what the EKA2L1 Android client offers. Standard libretro callbacks handle HW OpenGLES3 video, audio_batch and RetroPad input."
+INFO
+
+echo ""
+echo "================================================"
+echo "SUCCESS: $FRAMEWORK_DIR"
+echo "         $INFO_PATH"
+echo "================================================"
+ls -lh "$FRAMEWORK_DIR/$TARGET_BINARY" "$INFO_PATH"
+echo ""
+echo "Architecture:"
+file   "$FRAMEWORK_DIR/$TARGET_BINARY"
+echo ""
+echo "Exported retro_* symbols:"
+nm -gU "$FRAMEWORK_DIR/$TARGET_BINARY" 2>/dev/null | grep -E " _retro_" | head -40
+echo ""
+echo "Signature:"
+codesign -dv "$FRAMEWORK_DIR/$TARGET_BINARY" 2>&1 | head -5
+echo ""
+echo "Next steps:"
+echo "  1. Copy $FRAMEWORK_NAME into your RetroArch-iOS frameworks/ dir"
+echo "  2. Copy $INFO_NAME into your RetroArch info/ dir (modules/info on iOS)"
+echo "  3. In RetroArch iOS, pick 'Load Core' -> 'EKA2L1'"

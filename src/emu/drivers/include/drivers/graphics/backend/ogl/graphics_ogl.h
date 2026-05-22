@@ -202,6 +202,8 @@ namespace eka2l1::drivers {
         void submit_command_list(command_list &cmd_list) override;
 
         void run() override;
+        /** Drain queued command lists without blocking (libretro main thread). */
+        std::size_t pump_pending_commands();
         void abort() override;
         void dispatch(command &cmd) override;
         void bind_swapchain_framebuf() override;
@@ -225,5 +227,19 @@ namespace eka2l1::drivers {
         bool aborted() const override {
             return should_stop.load();
         }
+
+#if defined(EKA2L1_LIBRETRO)
+        /** When true, submit_command_list runs on the calling thread (libretro main). */
+        static void libretro_gl_set_immediate_submit(bool enable);
+
+        /** Blit a screen bitmap's offscreen FBO into the libretro HW framebuffer. */
+        bool blit_screen_bitmap_to_swapchain(drivers::handle bitmap_h, int dst_w, int dst_h);
+
+        /** Read one RGBA pixel from a bitmap's FBO (for libretro diagnostics). */
+        bool libretro_sample_bitmap_fbo_pixel(drivers::handle bitmap_h, int x, int y, GLubyte rgba[4]);
+
+        /** Read one RGBA pixel from a bitmap's GPU texture (post update_bitmap). */
+        bool libretro_sample_bitmap_texture_pixel(drivers::handle bitmap_h, int x, int y, GLubyte rgba[4]);
+#endif
     };
 }

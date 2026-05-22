@@ -30,6 +30,10 @@
 #include <drivers/graphics/backend/ogl/fb_ogl.h>
 #include <glad/glad.h>
 
+#if defined(EKA2L1_LIBRETRO)
+#include <drivers/graphics/libretro_hw_framebuffer.h>
+#endif
+
 #if EKA2L1_PLATFORM(ANDROID)
 #include <EGL/egl.h>
 #endif
@@ -54,7 +58,11 @@ namespace eka2l1::drivers {
             }
 
             case graphics::gl_context::mode::opengl_es: {
-#if EKA2L1_PLATFORM(ANDROID)
+#if defined(EKA2L1_LIBRETRO)
+                // GLAD is loaded in the libretro core (retro_hw_render_callback
+                // get_proc_address) before the graphics driver is constructed.
+                break;
+#elif EKA2L1_PLATFORM(ANDROID)
                 if (!gladLoadGLES2Loader((GLADloadproc) eglGetProcAddress)) {
                     LOG_CRITICAL(DRIVER_GRAPHICS, "gladLoadGLES2Loader() failed");
                     return;
@@ -239,25 +247,31 @@ namespace eka2l1::drivers {
         return true;
     }
 
-    static constexpr const char *sprite_norm_v_path = "resources//sprite_norm.vert";
-    static constexpr const char *sprite_norm_f_path = "resources//sprite_norm.frag";
-    static constexpr const char *sprite_mask_f_path = "resources//sprite_mask.frag";
-    static constexpr const char *sprite_upscaled_f_path = "resources//sprite_upscaled.frag";
-    static constexpr const char *brush_v_path = "resources//brush.vert";
-    static constexpr const char *brush_f_path = "resources//brush.frag";
-    static constexpr const char *pen_v_path = "resources//pen.vert";
-    static constexpr const char *pen_f_path = "resources//pen.frag";
-
     void ogl_graphics_driver::do_init() {
-        auto sprite_norm_vertex_module = std::make_unique<ogl_shader_module>(sprite_norm_v_path, shader_module_type::vertex);        
-        auto brush_vertex_module = std::make_unique<ogl_shader_module>(brush_v_path, shader_module_type::vertex);
-        auto pen_vertex_module = std::make_unique<ogl_shader_module>(pen_v_path, shader_module_type::vertex);
+#if defined(EKA2L1_LIBRETRO)
+        // Libretro iOS/Android layout: GLES shaders live in <emu_root>/resources/ (flat).
+        const char *shader_base = "resources//";
+#else
+        const char *shader_base = is_gles ? "resources/gles//" : "resources/gl//";
+#endif
 
-        auto sprite_norm_fragment_module = std::make_unique<ogl_shader_module>(sprite_norm_f_path, shader_module_type::fragment);
-        auto sprite_mask_fragment_module = std::make_unique<ogl_shader_module>(sprite_mask_f_path, shader_module_type::fragment);
-        auto sprite_upscale_fragment_module = std::make_unique<ogl_shader_module>(sprite_upscaled_f_path, shader_module_type::fragment);
-        auto brush_fragment_module = std::make_unique<ogl_shader_module>(brush_f_path, shader_module_type::fragment);
-        auto pen_fragment_module = std::make_unique<ogl_shader_module>(pen_f_path, shader_module_type::fragment);
+        auto sprite_norm_vertex_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "sprite_norm.vert", shader_module_type::vertex);
+        auto brush_vertex_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "brush.vert", shader_module_type::vertex);
+        auto pen_vertex_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "pen.vert", shader_module_type::vertex);
+
+        auto sprite_norm_fragment_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "sprite_norm.frag", shader_module_type::fragment);
+        auto sprite_mask_fragment_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "sprite_mask.frag", shader_module_type::fragment);
+        auto sprite_upscale_fragment_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "sprite_upscaled.frag", shader_module_type::fragment);
+        auto brush_fragment_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "brush.frag", shader_module_type::fragment);
+        auto pen_fragment_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "pen.frag", shader_module_type::fragment);
 
         sprite_program = std::make_unique<ogl_shader_program>();
         mask_program = std::make_unique<ogl_shader_program>();
@@ -265,7 +279,16 @@ namespace eka2l1::drivers {
         pen_program = std::make_unique<ogl_shader_program>();
         upscale_program = std::make_unique<ogl_shader_program>();
 
-        sprite_program->create(this, sprite_norm_vertex_module.get(), sprite_norm_fragment_module.get());
+        if (!sprite_norm_vertex_module->shader_handle() || !sprite_norm_fragment_module->shader_handle()) {
+            LOG_ERROR(DRIVER_GRAPHICS,
+                "GLES sprite shader files missing under {} (cwd must be data/ and resources/gles/ seeded)",
+                shader_base);
+        }
+
+        if (!sprite_program->create(this, sprite_norm_vertex_module.get(), sprite_norm_fragment_module.get())) {
+            LOG_ERROR(DRIVER_GRAPHICS, "sprite_program link failed (check resources/gles/*.vert|frag)");
+        }
+
         mask_program->create(this, sprite_norm_vertex_module.get(), sprite_mask_fragment_module.get());
         upscale_program->create(this, sprite_norm_vertex_module.get(), sprite_upscale_fragment_module.get());
         brush_program->create(this, brush_vertex_module.get(), brush_fragment_module.get());
@@ -372,8 +395,14 @@ namespace eka2l1::drivers {
 
         std::string extra_header = "";
 
+#if defined(EKA2L1_LIBRETRO)
+        const char *shader_base = "resources//";
+#else
+        const char *shader_base = is_gles ? "resources/gles//" : "resources/gl//";
+#endif
+
         if ((pending_upscale_shader_ == "default") || (pending_upscale_shader_ == "Default")) {
-            pending_upscale_shader_ = sprite_upscaled_f_path;
+            pending_upscale_shader_ = std::string(shader_base) + "sprite_upscaled.frag";
         } else {
             pending_upscale_shader_ = "resources//upscale//" + pending_upscale_shader_ + ".frag";
             if (is_gles) {
@@ -383,7 +412,8 @@ namespace eka2l1::drivers {
             }
         }
 
-        auto sprite_norm_vertex_module = std::make_unique<ogl_shader_module>(sprite_norm_v_path, shader_module_type::vertex);        
+        auto sprite_norm_vertex_module = std::make_unique<ogl_shader_module>(
+            std::string(shader_base) + "sprite_norm.vert", shader_module_type::vertex);        
         auto sprite_upscale_fragment_module = std::make_unique<ogl_shader_module>(pending_upscale_shader_, shader_module_type::fragment, extra_header);
 
         auto upscale_program_new = std::make_unique<ogl_shader_program>();
@@ -427,7 +457,16 @@ namespace eka2l1::drivers {
             new_surface_size_ = { -1, -1 };
         }
 
+#if defined(EKA2L1_LIBRETRO)
+        if (libretro_hw::get_current_framebuffer) {
+            const GLuint fbo = static_cast<GLuint>(libretro_hw::get_current_framebuffer());
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+#else
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+#endif
     }
 
     void ogl_graphics_driver::update_surface(void *new_surface_set) {
@@ -1214,11 +1253,11 @@ namespace eka2l1::drivers {
         }
 
         if (clear_bits & draw_buffer_bit_depth_buffer) {
-#ifdef EKA2L1_PLATFORM_ANDROID
-            glClearDepthf(color_to_clear[4]);
-#else
-            glClearDepth(color_to_clear[4]);
-#endif
+            if (is_gles) {
+                glClearDepthf(color_to_clear[4]);
+            } else {
+                glClearDepth(color_to_clear[4]);
+            }
             gl_flags |= GL_DEPTH_BUFFER_BIT;
         }
 
@@ -1715,6 +1754,16 @@ namespace eka2l1::drivers {
             backup.last_scissor[3]);
     }
 
+#if defined(EKA2L1_LIBRETRO)
+    namespace {
+    thread_local bool g_libretro_immediate_gl_submit = false;
+    }
+
+    void ogl_graphics_driver::libretro_gl_set_immediate_submit(const bool enable) {
+        g_libretro_immediate_gl_submit = enable;
+    }
+#endif
+
     void ogl_graphics_driver::submit_command_list(command_list &list) {
         if ((list.size_ == 0) || !list.base_ || should_stop) {
             if (list.base_) {
@@ -1723,7 +1772,26 @@ namespace eka2l1::drivers {
 
             return;
         }
+
+#if defined(EKA2L1_LIBRETRO)
+        // Main-thread upload/composite must not sit behind OS-thread redraw lists.
+        if (g_libretro_immediate_gl_submit) {
+            for (std::size_t i = 0; i < list.size_; i++) {
+                dispatch(list.base_[i]);
+            }
+
+            delete[] list.base_;
+            list.base_ = nullptr;
+            list.size_ = 0;
+            return;
+        }
+#endif
+
         list_queue.push(list);
+
+        // Queue stores a shallow copy of command_list; release caller ownership.
+        list.base_ = nullptr;
+        list.size_ = 0;
     }
 
     void ogl_graphics_driver::display(command &cmd) {
@@ -1902,6 +1970,28 @@ namespace eka2l1::drivers {
         }
     }
 
+    std::size_t ogl_graphics_driver::pump_pending_commands() {
+        std::size_t lists_processed = 0;
+
+        while (!should_stop) {
+            // Non-blocking drain: pop(1) waits at most 1 microsecond when empty.
+            std::optional<command_list> list = list_queue.pop(1);
+
+            if (!list) {
+                break;
+            }
+
+            for (std::size_t i = 0; i < list->size_; i++) {
+                dispatch(list->base_[i]);
+            }
+
+            delete[] list->base_;
+            ++lists_processed;
+        }
+
+        return lists_processed;
+    }
+
     void ogl_graphics_driver::run() {
         while (!should_stop) {
             std::optional<command_list> list = list_queue.pop();
@@ -1937,4 +2027,100 @@ namespace eka2l1::drivers {
     std::string ogl_graphics_driver::get_active_upscale_shader() const {
         return active_upscale_shader_;
     }
+
+#if defined(EKA2L1_LIBRETRO)
+    bool ogl_graphics_driver::blit_screen_bitmap_to_swapchain(const drivers::handle bitmap_h,
+        const int dst_w, const int dst_h) {
+        bitmap *bmp = get_bitmap(bitmap_h);
+        if (!bmp || !bmp->fb || !bmp->tex) {
+            return false;
+        }
+
+        auto *src_fb = static_cast<ogl_framebuffer *>(bmp->fb.get());
+        const eka2l1::vec2 tex_size = bmp->tex->get_size();
+        const int src_w = static_cast<int>(tex_size.x);
+        const int src_h = static_cast<int>(tex_size.y);
+
+        if (src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) {
+            return false;
+        }
+
+        GLint prev_read = 0;
+        GLint prev_draw = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &prev_draw);
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fb->get_fbo());
+        bind_swapchain_framebuf();
+
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_BLEND);
+
+        // Screen bitmap FBO is rendered with top-left ortho; libretro HW FBO uses
+        // bottom_left_origin — flip Y when blitting (non-libretro fast path only).
+        glBlitFramebuffer(0, 0, src_w, src_h, 0, dst_h, dst_w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+
+        static std::uint64_t src_sample_serial = 0;
+        if (++src_sample_serial <= 3 || src_sample_serial == 60) {
+            GLubyte src_px[4] = {0, 0, 0, 0};
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fb->get_fbo());
+            glReadPixels(src_w / 2, src_h / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, src_px);
+            LOG_INFO(DRIVER_GRAPHICS,
+                "[eka2l1-lr] screen FBO center before blit: R{} G{} B{} A{}",
+                src_px[0], src_px[1], src_px[2], src_px[3]);
+        }
+
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read));
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, static_cast<GLuint>(prev_draw));
+
+        return true;
+    }
+
+    bool ogl_graphics_driver::libretro_sample_bitmap_texture_pixel(const drivers::handle bitmap_h, const int x, const int y,
+        GLubyte rgba[4]) {
+        bitmap *bmp = get_bitmap(bitmap_h);
+        if (!bmp || !bmp->tex) {
+            return false;
+        }
+
+        GLint prev_read = 0;
+        GLint prev_fb = 0;
+        GLuint read_fbo = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fb);
+        glGenFramebuffers(1, &read_fbo);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, read_fbo);
+        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+            static_cast<GLuint>(bmp->tex->driver_handle()), 0);
+        glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read));
+        glBindFramebuffer(GL_FRAMEBUFFER, static_cast<GLuint>(prev_fb));
+        glDeleteFramebuffers(1, &read_fbo);
+        return true;
+    }
+
+    bool ogl_graphics_driver::libretro_sample_bitmap_fbo_pixel(const drivers::handle bitmap_h, const int x, const int y,
+        GLubyte rgba[4]) {
+        bitmap *bmp = get_bitmap(bitmap_h);
+        if (!bmp) {
+            return false;
+        }
+
+        if (!bmp->fb) {
+            bmp->init_fb(this);
+        }
+        if (!bmp->fb) {
+            return false;
+        }
+
+        auto *src_fb = static_cast<ogl_framebuffer *>(bmp->fb.get());
+        GLint prev_read = 0;
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_read);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, src_fb->get_fbo());
+        glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read));
+        return true;
+    }
+#endif
 }

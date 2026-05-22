@@ -18,6 +18,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <common/log.h>
 #include <common/platform.h>
 
 #include <services/accessory/accessory.h>
@@ -66,9 +67,11 @@
 #include <services/window/window.h>
 #include <services/host_launch.h>
 
+#include <services/framework.h>
 #include <services/init.h>
 #include <system/epoc.h>
 #include <utils/locale.h>
+#include <utils/err.h>
 #include <utils/system.h>
 
 #include <config/config.h>
@@ -77,6 +80,41 @@
 #if EKA2L1_PLATFORM(WIN32)
 #include <Windows.h>
 #endif
+
+namespace eka2l1 {
+    class basic_stub_session : public service::typical_session {
+    public:
+        explicit basic_stub_session(service::typical_server *serv, const kernel::uid client_ss_uid,
+            epoc::version client_version)
+            : service::typical_session(serv, client_ss_uid, client_version) {
+        }
+
+        void fetch(service::ipc_context *ctx) override {
+            LOG_WARN(SERVICE_ECOM, "Stubbed server {} opcode 0x{:X}",
+                server<service::typical_server>()->name(), ctx->msg->function);
+            // ECom is often queried during server bootstrap (for example by
+            // CdlServer). Returning KErrNotSupported makes those callers Leave
+            // before they can install a trap handler; an empty successful reply
+            // lets them continue with no plugin implementations.
+            for (int i = 0; i < 4; ++i) {
+                ctx->set_descriptor_argument_length(i, 0);
+            }
+            ctx->complete(epoc::error_none);
+        }
+    };
+
+    class basic_stub_server : public service::typical_server {
+    public:
+        explicit basic_stub_server(system *sys, const std::string &name)
+            : service::typical_server(sys, name) {
+        }
+
+        void connect(service::ipc_context &ctx) override {
+            create_session<basic_stub_session>(&ctx);
+            typical_server::connect(ctx);
+        }
+    };
+}
 
 #define CREATE_SERVER_D(sys, svr, ...)                                                 \
     std::unique_ptr<service::server> temp = std::make_unique<svr>(sys, ##__VA_ARGS__); \

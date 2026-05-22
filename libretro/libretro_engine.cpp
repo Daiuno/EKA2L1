@@ -1,0 +1,454 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "libretro_engine.h"
+
+#include "libretro_audio.h"
+#include "libretro_emu_window.h"
+#include "libretro_input.h"
+#include "libretro_options.h"
+#include "libretro_paths.h"
+#include "libretro_screen.h"
+
+#include <common/cvt.h>
+#include <common/fileutils.h>
+#include <common/log.h>
+#include <common/path.h>
+#include <common/platform.h>
+#include <config/app_settings.h>
+#include <config/config.h>
+#include <drivers/graphics/graphics.h>
+#include <drivers/sensor/sensor.h> // complete type for unique_ptr::~unique_ptr
+#include <kernel/codeseg.h>
+#include <kernel/ipc.h>
+#include <kernel/kernel.h>
+#include <kernel/process.h>
+#include <kernel/thread.h>
+#include <package/manager.h>
+#include <services/applist/applist.h>
+#include <system/devices.h>
+#include <system/epoc.h>
+#include <utils/apacmd.h>
+#include <vfs/vfs.h>
+
+#include <cstdio>
+#include <cstdlib>
+
+extern "C" void eka2l1_lr_log_chunk_adjust(const char *process_name,
+    const std::uint32_t process_uid, const std::int32_t handle,
+    const std::int32_t type, const std::int32_t a1, const std::int32_t a2,
+    const std::int32_t result, const std::uint32_t bottom_before,
+    const std::uint32_t top_before, const std::uint32_t bottom_after,
+    const std::uint32_t top_after, const std::uint32_t committed_after,
+    const std::uint32_t max_size) {
+    if (process_uid != 0x10009D8F && result == 0) {
+        return;
+    }
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] chunk_adjust: process=\"%s\" uid=0x%08X h=0x%X "
+        "type=%d a1=0x%X a2=0x%X result=%d bottom=0x%X->0x%X "
+        "top=0x%X->0x%X committed=0x%X max=0x%X\n",
+        process_name ? process_name : "none", process_uid, handle, type, a1, a2,
+        result, bottom_before, bottom_after, top_before, top_after,
+        committed_after, max_size);
+}
+
+namespace eka2l1::libretro {
+
+namespace {
+
+eka2l1::config::state &cfg_singleton() {
+    static eka2l1::config::state cfg;
+    return cfg;
+}
+
+std::string hex32(const std::uint32_t value) {
+    char buf[11];
+    std::snprintf(buf, sizeof(buf), "0x%08X", value);
+    return buf;
+}
+
+std::string describe_guest_pc(kernel_system *kern, kernel::process *process,
+    const std::uint32_t pc) {
+    if (!kern || !process || pc == 0) {
+        return "none";
+    }
+
+    for (const auto &obj : kern->get_codeseg_list()) {
+        auto *seg = reinterpret_cast<kernel::codeseg *>(obj.get());
+        if (!seg) {
+            continue;
+        }
+
+        const auto base = seg->get_code_run_addr(process);
+        const auto size = seg->get_code_size();
+        if (base <= pc && pc < base + size) {
+            return common::ucs2_to_utf8(seg->get_full_path()) +
+                "+" + hex32(pc - base);
+        }
+    }
+
+    return "unmapped";
+}
+
+void set_luajit_runtime_mode(const bool enable_jit) {
+#if defined(_WIN32)
+    _putenv_s("EKA2L1_LUAJIT_ENABLE_JIT", enable_jit ? "1" : "0");
+#else
+    setenv("EKA2L1_LUAJIT_ENABLE_JIT", enable_jit ? "1" : "0", 1);
+#endif
+}
+
+} // namespace
+
+eka2l1::config::state &extension_config_storage() {
+    return cfg_singleton();
+}
+
+bool engine_stage_one(core_state &st) {
+    eka2l1::log::setup_log(nullptr);
+
+    const std::string data_root = resolve_storage_dir(st.system_dir, st.save_dir);
+    const std::string emu_root = resolve_emulator_root(data_root);
+    bootstrap_storage(emu_root, data_root);
+
+    // Match Android: cwd = <EKA2L1>/ (config.yml, resources/, compat/), storage = data/.
+    if (!emu_root.empty()) {
+        eka2l1::common::set_current_directory(emu_root);
+    }
+
+    auto &cfg = cfg_singleton();
+    cfg.storage = data_root;
+    cfg.deserialize();
+    cfg.storage = data_root;
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] paths: emu_root=%s data=%s\n",
+        emu_root.c_str(), data_root.c_str());
+    bool jit_capable = false;
+    const bool can_query_jit = env_cb &&
+        env_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &jit_capable);
+    if (options().cpu_backend == 1 && (!can_query_jit || !jit_capable)) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] Dynarmic requested but frontend did not report JIT support; using dyncom\n");
+    }
+    const bool use_jit_backend = options().cpu_backend == 1 && can_query_jit && jit_capable;
+    cfg.cpu_backend = use_jit_backend ? "dynarmic" : "dyncom";
+    cfg.device = options().device_index;
+    st.config = &cfg;
+    set_luajit_runtime_mode(use_jit_backend);
+
+    st.app_settings = std::make_unique<eka2l1::config::app_settings>(&cfg);
+
+    eka2l1::system_create_components comp;
+    comp.audio_    = nullptr;
+    comp.graphics_ = nullptr;
+    comp.conf_     = &cfg;
+    comp.settings_ = st.app_settings.get();
+
+    st.symsys = std::make_unique<eka2l1::system>(comp);
+    const ::arm_emulator_type cpu_executor =
+#if EKA2L1_ARCH(ARM)
+        use_jit_backend ? ::arm_emulator_type::r12l1 : ::arm_emulator_type::dyncom;
+#else
+        use_jit_backend ? ::arm_emulator_type::dynarmic : ::arm_emulator_type::dyncom;
+#endif
+    st.symsys->set_cpu_executor_type(cpu_executor);
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] CPU backend: config=%s executor=%d jit_capable=%d queried=%d luajit_jit=%d\n",
+        cfg.cpu_backend.c_str(), static_cast<int>(cpu_executor),
+        jit_capable ? 1 : 0, can_query_jit ? 1 : 0,
+        use_jit_backend ? 1 : 0);
+
+    eka2l1::device_manager *dvc = st.symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] no Symbian device under %s — install firmware first\n",
+            data_root.c_str());
+        st.app_settings.reset();
+        st.symsys.reset();
+        st.config = nullptr;
+        return false;
+    }
+
+    st.symsys->startup();
+
+    st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
+        if (st.gl_ready && st.graphics_driver) {
+            register_screen_present_callbacks(the_sys);
+        }
+    });
+
+    if (!st.symsys->set_device(cfg.device)) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] device index %u out of range, using 0\n", cfg.device);
+        cfg.device = 0;
+        st.symsys->set_device(0);
+    }
+
+    st.symsys->mount(::drive_c, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/c/"), ::io_attrib_internal);
+    st.symsys->mount(::drive_d, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/d/"), ::io_attrib_internal);
+    st.symsys->mount(::drive_e, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/e/"), ::io_attrib_removeable);
+
+    return true;
+}
+
+bool engine_stage_two(core_state &st) {
+    if (!st.symsys || st.stage_two_done) {
+        return st.stage_two_done;
+    }
+
+    eka2l1::device_manager *dvc = st.symsys->get_device_manager();
+    if (!dvc || !dvc->get_current()) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] stage two: no current device\n");
+        return false;
+    }
+
+    const std::string storage = st.config->storage;
+    st.symsys->mount(::drive_z, ::drive_media::rom,
+        eka2l1::add_path(storage, "drives/z/"),
+        ::io_attrib_internal | ::io_attrib_write_protected);
+
+    st.audio_driver = std::make_unique<libretro_audio_driver>(
+        static_cast<std::uint32_t>(st.config->audio_master_volume),
+        st.config->midi_backend == eka2l1::config::MIDI_BACKEND_MINIBAE
+            ? eka2l1::drivers::player_type_minibae
+            : eka2l1::drivers::player_type_tsf);
+    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_HSB, st.config->hsb_bank_path);
+    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_SF2, st.config->sf2_bank_path);
+    st.audio_driver->resume();
+    st.symsys->set_audio_driver(st.audio_driver.get());
+
+    st.sensor_driver = eka2l1::drivers::sensor_driver::instantiate();
+    if (st.sensor_driver) {
+        st.symsys->set_sensor_driver(st.sensor_driver.get());
+    }
+
+    st.symsys->initialize_user_parties();
+
+    if (auto *kern = st.symsys->get_kernel_system()) {
+        kern->register_thread_kill_callback([](kernel::thread *thread,
+            const std::string &category, const std::int32_t reason) {
+            auto *process = thread ? thread->owning_process() : nullptr;
+            auto *ctx = thread ? &thread->get_thread_context() : nullptr;
+            auto *kern_owner = thread ? thread->get_kernel_object_owner() : nullptr;
+            const std::uint32_t pc = ctx ? ctx->get_pc() : 0;
+            const std::uint32_t lr = ctx ? ctx->get_lr() : 0;
+            auto *local_data = thread ? thread->get_local_data() : nullptr;
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] thread killed: thread=\"%s\" process=\"%s\" uid=0x%08X "
+                "type=%d reason=%d category=\"%s\" pc=0x%08X(%s) lr=0x%08X(%s) "
+                "sp=0x%08X cpsr=0x%08X r0=0x%08X r1=0x%08X r2=0x%08X r3=0x%08X "
+                "trap=0x%08X leave_depth=%d last_svc=0x%X\n",
+                thread ? thread->name().c_str() : "none",
+                process ? process->name().c_str() : "none",
+                process ? process->get_uid() : 0,
+                thread ? static_cast<int>(thread->get_exit_type()) : -1,
+                reason, category.c_str(),
+                pc, describe_guest_pc(kern_owner, process, pc).c_str(),
+                lr, describe_guest_pc(kern_owner, process, lr).c_str(),
+                ctx ? ctx->get_sp() : 0,
+                ctx ? ctx->cpsr : 0,
+                ctx ? ctx->cpu_registers[0] : 0,
+                ctx ? ctx->cpu_registers[1] : 0,
+                ctx ? ctx->cpu_registers[2] : 0,
+                ctx ? ctx->cpu_registers[3] : 0,
+                local_data ? local_data->trap_handler.ptr_address() : 0,
+                thread ? thread->get_leave_depth() : 0,
+                thread ? thread->last_syscall() : 0);
+        });
+        kern->register_ipc_send_callback([](const std::string &server_name, const int ord,
+            const ipc_arg &args, const address reqsts_addr, kernel::thread *sender) {
+            static std::uint64_t cdl_ipc_serial = 0;
+            if (server_name != "CdlServer" && server_name != "cdlserver") {
+                return;
+            }
+
+            ++cdl_ipc_serial;
+            if (cdl_ipc_serial <= 32 || (cdl_ipc_serial % 256) == 0) {
+                auto *process = sender ? sender->owning_process() : nullptr;
+                EKA2L1_LR_LOG(RETRO_LOG_INFO,
+                    "[eka2l1-lr] CdlServer IPC #%llu: opcode=0x%X sender=\"%s\" "
+                    "process=\"%s\" uid=0x%08X reqsts=0x%08X args=[0x%X,0x%X,0x%X,0x%X] flag=0x%X\n",
+                    static_cast<unsigned long long>(cdl_ipc_serial), ord,
+                    sender ? sender->name().c_str() : "none",
+                    process ? process->name().c_str() : "none",
+                    process ? process->get_uid() : 0,
+                    static_cast<std::uint32_t>(reqsts_addr),
+                    args.args[0], args.args[1], args.args[2], args.args[3], args.flag);
+            }
+        });
+    }
+
+    if (auto *pkg = st.symsys->get_packages()) {
+        pkg->load_registries();
+        pkg->migrate_legacy_registries();
+    }
+
+    if (st.graphics_driver) {
+        register_screen_present_callbacks(st.symsys.get());
+    }
+
+    setup_input_bridge(st);
+
+    st.stage_two_done = true;
+    return true;
+}
+
+void engine_teardown_extension_session(core_state &st) {
+    unregister_screen_present_callbacks();
+    if (st.symsys) {
+        st.symsys->request_exit();
+    }
+    st.window.reset();
+    st.audio_driver.reset();
+    st.sensor_driver.reset();
+    st.graphics_driver.reset();
+    st.app_settings.reset();
+    st.symsys.reset();
+    st.config = nullptr;
+    st.stage_two_done = false;
+    st.gl_ready = false;
+    st.extension_session_owned = false;
+}
+
+bool extension_ensure_engine(core_state &st, const std::uint32_t need) {
+    const bool want_one = (need & ENGINE_NEED_STAGE_ONE) != 0;
+    const bool want_two = (need & ENGINE_NEED_STAGE_TWO) != 0;
+
+    if (!want_one && !want_two) {
+        return true;
+    }
+
+    if (st.save_dir.empty() && st.system_dir.empty()) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] extension engine: no storage — call retro_init() or "
+            "retro_eka2l1_set_storage_paths() first\n");
+        return false;
+    }
+
+    // Engine already up.
+    if (st.symsys) {
+        if (!want_two || st.stage_two_done) {
+            return true;
+        }
+        // Frontend started stage_one via retro_load_game but GL not ready yet.
+        if (st.game_loaded && !st.gl_ready) {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] extension needs stage two but GL context is not "
+                "ready — finish retro_load_game / context_reset first\n");
+            return false;
+        }
+        return engine_stage_two(st);
+    }
+
+    // Cold bootstrap for extension-only callers.
+    if (!engine_stage_one(st)) {
+        return false;
+    }
+
+    st.extension_session_owned = true;
+    ++st.extension_session_refs;
+
+    if (want_two && !engine_stage_two(st)) {
+        engine_teardown_extension_session(st);
+        if (st.extension_session_refs > 0) {
+            --st.extension_session_refs;
+        }
+        return false;
+    }
+
+    return true;
+}
+
+void extension_release_engine(core_state &st) {
+    if (st.extension_session_refs > 0) {
+        --st.extension_session_refs;
+    }
+
+    if (!st.extension_session_owned) {
+        return;
+    }
+
+    if (st.extension_session_refs > 0) {
+        return;
+    }
+
+    // A real game session took over — do not tear down underneath it.
+    if (st.game_loaded) {
+        st.extension_session_owned = false;
+        return;
+    }
+
+    engine_teardown_extension_session(st);
+}
+
+namespace {
+
+applist_server *resolve_applist(core_state &st) {
+    if (!st.symsys) {
+        return nullptr;
+    }
+    auto *kern = st.symsys->get_kernel_system();
+    if (!kern) {
+        return nullptr;
+    }
+    const auto sv_name = get_app_list_server_name_by_epocver(kern->get_epoc_version());
+    return reinterpret_cast<applist_server *>(kern->get_by_name<service::server>(sv_name));
+}
+
+void log_process_exit(kernel::process *pr) {
+    if (!pr) {
+        return;
+    }
+
+    EKA2L1_LR_LOG(RETRO_LOG_WARN,
+        "[eka2l1-lr] app process exited: name=\"%s\" uid=0x%08X type=%d reason=%d category=\"%s\"\n",
+        pr->name().c_str(), pr->get_uid(), static_cast<int>(pr->get_exit_type()),
+        pr->get_exit_reason(), common::ucs2_to_utf8(pr->get_exit_category()).c_str());
+}
+
+} // namespace
+
+bool launch_app_in_session(std::uint32_t uid) {
+    auto &st = state();
+    if (!st.symsys || !st.stage_two_done) {
+        EKA2L1_LR_TRACE("launch_app_in_session: engine not ready");
+        return false;
+    }
+
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        EKA2L1_LR_TRACE("launch_app_in_session: no applist server");
+        return false;
+    }
+
+    auto *reg = alserv->get_registration(uid);
+    if (!reg) {
+        EKA2L1_LR_TRACE("launch_app_in_session: UID 0x%08X not registered", uid);
+        return false;
+    }
+
+    epoc::apa::command_line cmd;
+    cmd.launch_cmd_ = epoc::apa::command_create;
+
+    EKA2L1_LR_TRACE("launch_app_in_session: kern->lock UID=0x%08X", uid);
+    auto *kern = st.symsys->get_kernel_system();
+    if (kern) {
+        kern->lock();
+    }
+
+    const bool ok = alserv->launch_app(*reg, cmd, nullptr, log_process_exit);
+
+    if (kern) {
+        kern->unlock();
+    }
+    EKA2L1_LR_TRACE("launch_app_in_session: leave ok=%d", ok ? 1 : 0);
+
+    return ok;
+}
+
+} // namespace eka2l1::libretro

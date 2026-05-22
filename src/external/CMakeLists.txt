@@ -72,11 +72,26 @@ if (EKA2L1_ENABLE_SCRIPTING_ABILITY)
 
         option(LUAJIT_DIR "" ON)
         set(LUAJIT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/luajit")
+        if (IOS OR CMAKE_SYSTEM_NAME STREQUAL "iOS")
+            if (LIBRETRO_IOS_ENABLE_LUAJIT_JIT)
+                set(LUAJIT_DISABLE_JIT OFF CACHE BOOL "Disable LuaJIT code generation on iOS" FORCE)
+                set(LUAJIT_ENABLE_JIT_ON_IOS ON CACHE BOOL "Allow LuaJIT JIT on iOS" FORCE)
+            else()
+                set(LUAJIT_DISABLE_JIT ON CACHE BOOL "Disable LuaJIT code generation on iOS" FORCE)
+                set(LUAJIT_ENABLE_JIT_ON_IOS OFF CACHE BOOL "Allow LuaJIT JIT on iOS" FORCE)
+            endif()
+        endif()
 
         add_subdirectory(luajit-cmake)
 
-        # Fix up a bit
-        target_include_directories(buildvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/luajit-cmake")
+        # Fix up a bit. Some LuaJIT CMake paths expose buildvm as a utility
+        # target, which cannot receive include directories.
+        if (TARGET buildvm)
+            get_target_property(BUILDVM_TARGET_TYPE buildvm TYPE)
+            if (NOT BUILDVM_TARGET_TYPE STREQUAL "UTILITY")
+                target_include_directories(buildvm PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/luajit-cmake")
+            endif()
+        endif()
 
         target_link_libraries(liblua INTERFACE luajit::lib luajit::header)
         target_include_directories(liblua INTERFACE "${CMAKE_CURRENT_BINARY_DIR}/luajit-cmake")
@@ -168,13 +183,30 @@ option (BUILD_TESTS "Build cubeb tests" OFF)
 # Forcefully disable AAudio (we build with API target 21 minimum)
 set (USE_AAUDIO FALSE CACHE INTERNAL "" FORCE)
 
-add_subdirectory(cubeb)
+# In libretro mode we never feed audio through cubeb — the frontend exposes
+# its own pull-style audio_batch callback that we drive from libretro_audio.
+# Cubeb's macOS AudioUnit backend additionally fails to build on the iOS SDK
+# (it uses kAudioHardwarePropertyDefaultInputDevice which is macOS-only),
+# so we skip the whole sub-project for the libretro target.
+if (NOT LIBRETRO)
+    add_subdirectory(cubeb)
+else()
+    # Provide an empty interface library so PRIVATE links of "cubeb" elsewhere
+    # in the build still resolve without #ifdef'ing every CMakeLists.
+    add_library(cubeb INTERFACE)
+endif()
 
 
 # FFMPEG
 add_subdirectory(ffmpeg)
 if (APPLE)
-    target_link_libraries(ffmpeg INTERFACE "-framework CoreVideo" "iconv")
+    # iOS already statically links iconv via the system; passing -liconv would
+    # fail. Add it only on macOS.
+    if (IOS)
+        target_link_libraries(ffmpeg INTERFACE "-framework CoreVideo")
+    else()
+        target_link_libraries(ffmpeg INTERFACE "-framework CoreVideo" "iconv")
+    endif()
 endif()
 
 option(CAPSTONE_BUILD_SHARED "Build shared library" OFF)
@@ -227,7 +259,11 @@ set (TSF_INCLUDE ${CMAKE_CURRENT_SOURCE_DIR} CACHE INTERNAL "TSF include path")
 
 # SDL2
 # Can't believe in 2022 the official CMake can't still ship a FindSDL2 with the program...
-if (NOT ANDROID)
+if (LIBRETRO)
+    # libretro mode never touches SDL2; the frontend (RetroArch) owns the
+    # window and input pump. Skipping the find_package keeps cross-builds
+    # like iOS arm64 free of host-only Homebrew dependencies.
+elseif (NOT ANDROID)
     set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_CURRENT_SOURCE_DIR}/sdl2-cmake-scripts")
 
     if(APPLE)

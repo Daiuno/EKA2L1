@@ -36,6 +36,16 @@
 #include <unistd.h>
 #endif
 
+// On Darwin (macOS / iOS) the regular `stat` struct already exposes 64-bit
+// off_t / ino_t fields, and `stat64` was removed from the public SDK around
+// iOS 13. We alias the *64 names to their plain counterparts so the cross-
+// platform calls below keep working without sprinkling more #ifdef branches.
+#if EKA2L1_PLATFORM(DARWIN)
+#  ifndef stat64
+#    define stat64 stat
+#  endif
+#endif
+
 #if EKA2L1_PLATFORM(POSIX)
 #include <dirent.h>
 #endif

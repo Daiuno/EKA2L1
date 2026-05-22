@@ -35,6 +35,16 @@
 
 #include <loader/rom.h>
 
+#if defined(EKA2L1_LIBRETRO)
+extern "C" void eka2l1_lr_log_chunk_adjust(const char *process_name,
+    const std::uint32_t process_uid, const std::int32_t handle,
+    const std::int32_t type, const std::int32_t a1, const std::int32_t a2,
+    const std::int32_t result, const std::uint32_t bottom_before,
+    const std::uint32_t top_before, const std::uint32_t bottom_after,
+    const std::uint32_t top_after, const std::uint32_t committed_after,
+    const std::uint32_t max_size);
+#endif
+
 #include <config/config.h>
 
 #include <common/algorithm.h>
@@ -56,6 +66,27 @@ namespace eka2l1::epoc {
 
     static eka2l1::kernel::thread_local_data *current_local_data(kernel_system *kern) {
         return kern->crr_thread()->get_local_data();
+    }
+
+    static void dispatch_thread_exception(kernel_system *kern, kernel::thread *thr, const std::int32_t type) {
+        if (thr == kern->crr_thread()) {
+            arm::core *cpu = kern->get_cpu();
+            arm::core::thread_context &ctx = thr->get_thread_context();
+
+            cpu->save_context(ctx);
+            thr->call_exception_handler(type);
+
+            if (kern->is_eka1()) {
+                // EKA1's SVC return path jumps to LR after the handler returns.
+                // Mirror the handler PC into LR so the exception guard is reached.
+                ctx.set_lr(ctx.get_pc());
+            }
+
+            cpu->load_context(ctx);
+            return;
+        }
+
+        thr->call_exception_handler(type);
     }
 
     static codeseg_ptr get_codeseg_from_addr(kernel_system *kern, kernel::process *pr, const std::uint32_t addr,
@@ -1440,38 +1471,61 @@ namespace eka2l1::epoc {
         chunk_ptr chunk = kern->get<kernel::chunk>(h);
 
         if (!chunk) {
+#if defined(EKA2L1_LIBRETRO)
+            auto *process = kern->crr_process();
+            eka2l1_lr_log_chunk_adjust(process ? process->name().c_str() : "none",
+                process ? process->get_uid() : 0, h, type, a1, a2, epoc::error_bad_handle,
+                0, 0, 0, 0, 0, 0);
+#endif
             return epoc::error_bad_handle;
         }
 
+        const std::uint32_t bottom_before = chunk->bottom_offset();
+        const std::uint32_t top_before = chunk->top_offset();
+        std::int32_t result = epoc::error_general;
+
         switch (type) {
         case 0:
-            return (chunk->adjust(a1) ? epoc::error_none : epoc::error_no_memory);
+            result = (chunk->adjust(a1) ? epoc::error_none : epoc::error_no_memory);
+            break;
 
         case 1:
-            return (chunk->adjust_de(a1, a2) ? epoc::error_none : epoc::error_no_memory);
+            result = (chunk->adjust_de(a1, a2) ? epoc::error_none : epoc::error_no_memory);
+            break;
 
         case 2:
-            return chunk->commit_symbian_compat(a1, a2);
+            result = chunk->commit_symbian_compat(a1, a2);
+            break;
 
         case 3:
-            return (chunk->decommit(a1, a2) ? epoc::error_none : epoc::error_general);
+            result = (chunk->decommit(a1, a2) ? epoc::error_none : epoc::error_general);
+            break;
 
         case 4: {
             // Allocate. Afaik this adds more commit size
-            std::int32_t result = chunk->allocate(a1);
+            result = chunk->allocate(a1);
             if (result < 0) {
-                return epoc::error_no_memory;
+                result = epoc::error_no_memory;
             }
-
-            return result;
+            break;
         }
 
         case 5:
         case 6:
-            return epoc::error_none;
+            result = epoc::error_none;
+            break;
         }
 
-        return epoc::error_general;
+#if defined(EKA2L1_LIBRETRO)
+        auto *process = kern->crr_process();
+        eka2l1_lr_log_chunk_adjust(process ? process->name().c_str() : "none",
+            process ? process->get_uid() : 0, h, type, a1, a2, result,
+            bottom_before, top_before, chunk->bottom_offset(), chunk->top_offset(),
+            static_cast<std::uint32_t>(chunk->committed()),
+            static_cast<std::uint32_t>(chunk->max_size()));
+#endif
+
+        return result;
     }
 
     BRIDGE_FUNC(void, imb_range, eka2l1::ptr<void> addr, std::uint32_t size) {
@@ -2255,6 +2309,9 @@ namespace eka2l1::epoc {
         }
 
         thr->signal_request();
+        if (thr != kern->crr_thread()) {
+            kern->prepare_reschedule();
+        }
     }
 
     BRIDGE_FUNC(std::int32_t, thread_rename, kernel::handle h, eka2l1::ptr<desc8> name_des) {
@@ -3255,8 +3312,16 @@ namespace eka2l1::epoc {
             return epoc::error_bad_handle;
         }
 
+        if (thr->get_exception_handler()) {
+            dispatch_thread_exception(kern, thr, type);
+            return epoc::error_none;
+        }
+
         if (thr == kern->crr_thread()) {
-            return epoc::error_general;
+            LOG_ERROR(KERNEL, "Raising exception on same thread with no handler!");
+            thr->kill(kernel::entity_exit_type::panic, kernel::KERN_EXEC_CAT, kernel::kern_exec_exception_no_handler);
+        } else {
+            thr->kill(kernel::entity_exit_type::kill, u"EXCEPTION", epoc::error_died);
         }
 
         return epoc::error_not_supported;
@@ -3271,13 +3336,8 @@ namespace eka2l1::epoc {
         }
 
         if (thr->get_exception_handler()) {
-            if (thr == kern->crr_thread()) {
-                // It has an exception handler, don't care..
-                return epoc::error_general;
-            } else {
-                thr->call_exception_handler(type);
-                return epoc::error_none;
-            }
+            dispatch_thread_exception(kern, thr, type);
+            return epoc::error_none;
         }
 
         if (thr == kern->crr_thread()) {

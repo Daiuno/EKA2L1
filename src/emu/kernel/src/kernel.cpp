@@ -483,7 +483,9 @@ namespace eka2l1 {
 
         // Set CPU SVC handler
         cpu_->system_call_handler = [this](const std::uint32_t ordinal) {
-            // crr_thread()->add_last_syscall(ordinal);
+            if (crr_thread()) {
+                crr_thread()->add_last_syscall(ordinal);
+            }
             get_lib_manager()->call_svc(ordinal);
 
             // EKA1 does not use BX LR to jump back, they let kernel do it

@@ -323,6 +323,13 @@ namespace eka2l1::drivers {
         drivers::texture_format converted_format = data_format;
         drivers::texture_data_type converted_data_type = data_type;
 
+#if defined(EKA2L1_LIBRETRO)
+        // Libretro CPU screen upload supplies RGBA bytes (see libretro_screen.cpp).
+        if (converted_format == drivers::texture_format::bgra) {
+            converted_format = drivers::texture_format::rgba;
+        }
+#endif
+
         std::vector<std::uint8_t> converted_data;
         if (data_type == drivers::texture_data_type::compressed) {
             ogl_graphics_driver *ogl_driver = reinterpret_cast<ogl_graphics_driver*>(driver);

@@ -33,6 +33,9 @@
 #include <kernel/kernel.h>
 #include <system/epoc.h>
 
+#include <cstdlib>
+#include <cstring>
+
 namespace eka2l1::manager {
     static void script_file_changed_callback(void *data, common::directory_changes &changes) {
         scripts *manager = reinterpret_cast<scripts*>(data);
@@ -238,6 +241,11 @@ namespace eka2l1::manager {
             if (eka2l1::path_extension(path) == ".lua") {
                 lua_State *new_state = luaL_newstate();
                 luaL_openlibs(new_state);
+                const char *luajit_jit = std::getenv("EKA2L1_LUAJIT_ENABLE_JIT");
+                const bool enable_luajit_jit = luajit_jit && (std::strcmp(luajit_jit, "1") == 0);
+                luaL_dostring(new_state, enable_luajit_jit
+                    ? "local ok,j=pcall(require,'jit'); if ok and j and j.on then j.on(true, true) end"
+                    : "local ok,j=pcall(require,'jit'); if ok and j and j.off then j.off(true, true) end");
                 luaL_dostring(new_state, "package.path = package.path .. ';scripts/?.lua'");
 
                 common::ro_std_file_stream script_stream(name_full, true);

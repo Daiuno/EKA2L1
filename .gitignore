@@ -17,3 +17,4 @@ out
 .metadata
 cmake-build-*
 .idea
+.DS_Store

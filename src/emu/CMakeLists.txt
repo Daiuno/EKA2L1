@@ -38,6 +38,9 @@ add_subdirectory(vfs)
 if (ANDROID)
     include_directories(android/app/src/main)
     add_subdirectory(android/app/src/main/cpp)
+elseif (LIBRETRO)
+    # In libretro mode the frontend (RetroArch) owns the UI; the libretro module
+    # is built from the top-level libretro/ subdirectory. We do not pull in Qt.
 else()
     add_subdirectory(qt)
 endif()

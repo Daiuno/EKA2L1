@@ -38,9 +38,14 @@ namespace eka2l1::drivers {
         cmd_list.size_ = 1;
         *cmd_list.base_ = cmd;
 
-        std::unique_lock<std::mutex> ulock(drv->mut_);
         drv->submit_command_list(cmd_list);
-        drv->cond_.wait(ulock, [&]() { return status != -100; });
+
+        // submit_command_list transfers list ownership to the queue; do not
+        // touch cmd_list.base_ after submit.
+        {
+            std::unique_lock<std::mutex> ulock(drv->mut_);
+            drv->cond_.wait(ulock, [&]() { return status != -100 || drv->aborted(); });
+        }
 
         return status;
     }

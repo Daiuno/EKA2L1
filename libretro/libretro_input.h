@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <libretro.h>
+
+namespace eka2l1::libretro {
+
+struct core_state;
+
+// Populate the descriptor table the frontend uses to render the controller
+// overlay (joypad layout / button labels).
+void set_input_descriptors();
+
+// Pumped once per `retro_run`. Polls RetroPad state and injects Symbian
+// std_scan_code key events into WServ via key_raw (same path as Android).
+void poll_input();
+
+// Log WServ readiness after stage_two completes.
+void setup_input_bridge(core_state &st);
+
+} // namespace eka2l1::libretro

@@ -938,6 +938,9 @@ namespace eka2l1 {
         static constexpr std::uint32_t MAX_SYSCALL_STACK = 4;
 
         std::uint32_t thread::last_syscall() const {
+            if (last_syscalls.empty()) {
+                return 0;
+            }
             return last_syscalls.back();
         }
 

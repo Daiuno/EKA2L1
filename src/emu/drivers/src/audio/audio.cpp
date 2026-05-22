@@ -18,9 +18,12 @@
  */
 
 #include <drivers/audio/audio.h>
-#include <drivers/audio/backend/cubeb/audio_cubeb.h>
 
 #include <common/platform.h>
+
+#if !defined(EKA2L1_LIBRETRO)
+#include <drivers/audio/backend/cubeb/audio_cubeb.h>
+#endif
 
 #if EKA2L1_PLATFORM(WIN32)
 #include <drivers/audio/backend/wmf/wmf_loader.h>
@@ -137,6 +140,16 @@ namespace eka2l1::drivers {
 
     audio_driver_instance make_audio_driver(const audio_driver_backend backend, const std::uint32_t initial_master_vol,
         const player_type preferred_midi_backend) {
+#if defined(EKA2L1_LIBRETRO)
+        // In libretro mode the front-end owns the audio device; the core
+        // creates `libretro_audio_driver` directly and never reaches this
+        // factory. Returning nullptr keeps the symbol resolvable for the
+        // (unused) standalone code paths.
+        (void)backend;
+        (void)initial_master_vol;
+        (void)preferred_midi_backend;
+        return nullptr;
+#else
         switch (backend) {
         case audio_driver_backend::cubeb: {
             return std::make_unique<cubeb_audio_driver>(initial_master_vol, preferred_midi_backend);
@@ -147,5 +160,6 @@ namespace eka2l1::drivers {
         }
 
         return nullptr;
+#endif
     }
 }

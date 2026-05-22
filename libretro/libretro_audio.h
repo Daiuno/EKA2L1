@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <drivers/audio/audio.h>
+#include <drivers/audio/stream.h>
+
+#include <cstdint>
+#include <memory>
+
+namespace eka2l1::libretro {
+
+class libretro_audio_driver final : public eka2l1::drivers::audio_driver {
+public:
+    explicit libretro_audio_driver(std::uint32_t initial_master_volume = 100,
+                                   eka2l1::drivers::player_type preferred_midi =
+                                       eka2l1::drivers::player_type_tsf);
+    ~libretro_audio_driver() override;
+
+    std::unique_ptr<eka2l1::drivers::audio_output_stream> new_output_stream(
+        std::uint32_t sample_rate, std::uint8_t channels,
+        eka2l1::drivers::data_callback callback) override;
+
+    std::unique_ptr<eka2l1::drivers::audio_input_stream> new_input_stream(
+        std::uint32_t sample_rate, std::uint8_t channels,
+        eka2l1::drivers::data_callback callback) override;
+
+    std::uint32_t native_sample_rate() override { return 44100; }
+
+    void pump();
+};
+
+} // namespace eka2l1::libretro

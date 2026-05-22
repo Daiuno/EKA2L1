@@ -22,6 +22,8 @@
 #include <common/platform.h>
 #include <common/virtualmem.h>
 
+#include <cstdint>
+
 #if EKA2L1_PLATFORM(WIN32)
 #include <Windows.h>
 #elif EKA2L1_PLATFORM(UNIX) || EKA2L1_PLATFORM(DARWIN)
@@ -33,6 +35,35 @@
 #endif
 
 namespace eka2l1::common {
+#if EKA2L1_PLATFORM(UNIX) || EKA2L1_PLATFORM(DARWIN)
+    namespace {
+        std::size_t host_page_size() {
+            const long sys_page_size = sysconf(_SC_PAGESIZE);
+            return sys_page_size > 0 ? static_cast<std::size_t>(sys_page_size) : 4096;
+        }
+
+        bool protect_host_page_range(void *ptr, const std::size_t size, const int protection) {
+            if (!ptr || size == 0) {
+                return true;
+            }
+
+            const std::size_t page_size = host_page_size();
+            const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(ptr);
+            const std::uintptr_t end = start + size;
+            const std::uintptr_t aligned_start = start & ~(static_cast<std::uintptr_t>(page_size) - 1);
+            const std::uintptr_t aligned_end = (end + page_size - 1) & ~(static_cast<std::uintptr_t>(page_size) - 1);
+
+            return mprotect(reinterpret_cast<void *>(aligned_start), aligned_end - aligned_start, protection) != -1;
+        }
+
+        bool is_host_page_aligned_range(void *ptr, const std::size_t size) {
+            const std::size_t page_size = host_page_size();
+            const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(ptr);
+            return (start & (static_cast<std::uintptr_t>(page_size) - 1)) == 0 && (size % page_size) == 0;
+        }
+    }
+#endif
+
     void *map_memory(const std::size_t size) {
 #if EKA2L1_PLATFORM(WIN32)
         return VirtualAlloc(nullptr, size,
@@ -68,9 +99,7 @@ namespace eka2l1::common {
 
         if (!res) {
 #else
-        const int result = mprotect(ptr, size, translate_protection(commit_prot));
-
-        if (result == -1) {
+        if (!protect_host_page_range(ptr, size, translate_protection(commit_prot))) {
 #endif
             return false;
         }
@@ -84,9 +113,7 @@ namespace eka2l1::common {
 
         if (!res) {
 #else
-        const auto result = mprotect(ptr, size, PROT_NONE);
-
-        if (result == -1) {
+        if (is_host_page_aligned_range(ptr, size) && !protect_host_page_range(ptr, size, PROT_NONE)) {
 #endif
             return false;
         }
@@ -103,9 +130,7 @@ namespace eka2l1::common {
 
         if (!res) {
 #else
-        const int result = mprotect(ptr, size, translate_protection(new_prot));
-
-        if (result == -1) {
+        if (!protect_host_page_range(ptr, size, translate_protection(new_prot))) {
 #endif
             return false;
         }

@@ -4,6 +4,19 @@ if (BUILD_WITH_VULKAN)
             src/graphics/backend/vulkan/graphics_vulkan.cpp)
 endif ()
 
+set(DRIVERS_CUBEB_SOURCES
+        include/drivers/audio/backend/cubeb/audio_cubeb.h
+        include/drivers/audio/backend/cubeb/stream_cubeb.h
+        src/audio/backend/cubeb/audio_cubeb.cpp
+        src/audio/backend/cubeb/stream_cubeb.cpp)
+
+if (LIBRETRO)
+    # The libretro core routes audio through libretro_audio_driver directly
+    # and never instantiates cubeb_audio_driver. Cubeb's AudioUnit backend
+    # additionally won't build on the iOS SDK. Drop the sources.
+    set(DRIVERS_CUBEB_SOURCES "")
+endif()
+
 add_library(drivers
         include/drivers/itc.h
         include/drivers/driver.h
@@ -11,8 +24,7 @@ add_library(drivers
         include/drivers/audio/dsp.h
         include/drivers/audio/player.h
         include/drivers/audio/stream.h
-        include/drivers/audio/backend/cubeb/audio_cubeb.h
-        include/drivers/audio/backend/cubeb/stream_cubeb.h
+        ${DRIVERS_CUBEB_SOURCES}
         include/drivers/audio/backend/ffmpeg/dsp_ffmpeg.h
         include/drivers/audio/backend/ffmpeg/player_ffmpeg.h
         include/drivers/audio/backend/minibae/player_minibae.h
@@ -48,8 +60,6 @@ add_library(drivers
         src/audio/dsp.cpp
         src/audio/player.cpp
         src/audio/stream.cpp
-        src/audio/backend/cubeb/audio_cubeb.cpp
-        src/audio/backend/cubeb/stream_cubeb.cpp
         src/audio/backend/ffmpeg/dsp_ffmpeg.cpp
         src/audio/backend/ffmpeg/player_ffmpeg.cpp
         src/audio/backend/minibae/player_minibae.cpp
@@ -83,7 +93,15 @@ add_library(drivers
         src/video/backend/ffmpeg/video_player_ffmpeg.cpp
         src/video/video.cpp
         ${DRIVERS_VULKAN_SRC})
-if (NOT ANDROID)
+if (LIBRETRO)
+    # Libretro mode: replace SDL2 / JDK input + vibration backends with the
+    # generic no-op stubs that already ship with the drivers library
+    # (sensor_null, vibration_null) plus a libretro-side controller stub.
+    target_sources(drivers PRIVATE
+        src/graphics/emu_window.cpp
+        src/input/backend/emu_controller_stub.cpp
+        src/input/emu_controller_stub.cpp)
+elseif (NOT ANDROID)
     target_sources(drivers PRIVATE
         include/drivers/input/backend/emu_controller_sdl2.h
         include/drivers/hwrm/backend/vibration_sdl2.h
@@ -107,7 +125,13 @@ else()
         src/sensor/backend/android/sensor_android.h)
 endif()
 
-if(WIN32)
+if (LIBRETRO)
+    target_sources(drivers PRIVATE
+        src/graphics/backend/context_libretro.cpp
+        src/graphics/backend/context_libretro.h
+        src/graphics/libretro_hw_framebuffer.cpp
+    )
+elseif(WIN32)
     target_sources(drivers PRIVATE
         include/drivers/audio/backend/wmf/player_wmf.h
         include/drivers/audio/backend/wmf/wmf_loader.h
@@ -159,9 +183,26 @@ add_library(miniBAE_EMU STATIC ${MINIBAE_SHARED_SOURCES})
 target_include_directories(miniBAE_EMU
     PRIVATE include/drivers/audio/backend/minibae ${MINIBAE_INTERNAL_INCLUDE_DIRS})
 target_link_libraries(miniBAE_EMU PRIVATE common)
+# miniBAE is legacy C code (~2002) with int<->pointer casts and implicit
+# function declarations that Clang now reports as errors by default. Demote
+# them to warnings so the library builds on modern Xcode hosts.
+if (CMAKE_C_COMPILER_ID MATCHES "Clang|AppleClang")
+    target_compile_options(miniBAE_EMU PRIVATE
+        -Wno-error=int-conversion
+        -Wno-error=implicit-function-declaration
+        -Wno-error=implicit-int
+        -Wno-error=pointer-sign
+        -Wno-error=incompatible-pointer-types
+        -Wno-int-conversion
+        -Wno-implicit-function-declaration)
+endif()
 
 target_link_libraries(drivers PRIVATE common cubeb ffmpeg glad glm miniBAE_EMU)
-if (NOT ANDROID)
+if (LIBRETRO)
+    # No SDL2 in libretro mode. The frontend (RetroArch) owns the window /
+    # input pump and feeds us via libretro callbacks; we wire those up in the
+    # libretro/ subdirectory.
+elseif (NOT ANDROID)
     target_link_libraries(drivers PRIVATE SDL2)
 else()
     target_link_libraries(drivers PRIVATE android)

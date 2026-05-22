@@ -19,7 +19,10 @@
 
 #include <common/platform.h>
 #include <drivers/hwrm/backend/vibration_null.h>
-#ifdef EKA2L1_PLATFORM_ANDROID
+#if defined(EKA2L1_LIBRETRO)
+// libretro: the frontend owns the haptics layer, so we never instantiate the
+// SDL2 / JDK backend. The null vibrator below is a no-op.
+#elif defined(EKA2L1_PLATFORM_ANDROID)
 #include <drivers/hwrm/backend/vibration_jdk.h>
 #else
 #include <drivers/hwrm/backend/vibration_sdl2.h>
@@ -27,7 +30,9 @@
 
 namespace eka2l1::drivers::hwrm {
     std::unique_ptr<vibrator> make_suitable_vibrator() {
-#ifdef EKA2L1_PLATFORM_ANDROID
+#if defined(EKA2L1_LIBRETRO)
+        return std::make_unique<vibrator_null>();
+#elif defined(EKA2L1_PLATFORM_ANDROID)
         return std::make_unique<vibrator_jdk>();
 #else
         return std::make_unique<vibrator_sdl2>();

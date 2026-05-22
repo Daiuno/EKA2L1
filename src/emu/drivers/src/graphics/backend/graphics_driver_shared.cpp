@@ -72,8 +72,17 @@ namespace eka2l1::drivers {
         case 32:
             format = texture_format::bgra;
 
-            if (stricted)
+            if (stricted) {
+#if defined(EKA2L1_LIBRETRO)
+                // iOS GLES does not reliably accept BGRA as texture storage.
+                // Libretro's CPU screen path converts uploads to RGBA before
+                // update_bitmap(), so allocate 32bpp bitmaps as RGBA here.
+                format = texture_format::rgba;
+                internal_format = texture_format::rgba;
+#else
                 internal_format = texture_format::bgra;
+#endif
+            }
 
             break;
 

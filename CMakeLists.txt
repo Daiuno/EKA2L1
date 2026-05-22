@@ -13,6 +13,34 @@ option(EKA2L1_BUILD_VULKAN_BACKEND "Build Vulkan backend" OFF)
 option(EKA2L1_DEPLOY_DMG "Deploy EKA2L1 as .dmg" OFF)
 option(EKA2L1_BUILD_PATCH "Enable building Symbian's DLL patches using Symbian SDK" OFF)
 option(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE "Enable support for Discord Rich Presence" OFF)
+# Libretro core mode. When ON, the build produces a libretro module (eka2l1_libretro)
+# instead of the standalone Qt application. Tooling, tests, Qt UI, SDL2-backed
+# input/window/audio drivers and FFmpeg/Cubeb are skipped and replaced by stubs
+# that integrate with the frontend (RetroArch) via libretro callbacks.
+option(LIBRETRO "Set to ON to generate the libretro target" OFF)
+option(LIBRETRO_ENABLE_SCRIPTING "Enable Lua scripting in libretro builds" ON)
+option(LIBRETRO_IOS_ENABLE_LUAJIT_JIT "Enable LuaJIT JIT capability in iOS libretro builds" ON)
+
+if(LIBRETRO)
+    add_compile_definitions(__LIBRETRO__=1 LIBRETRO=1 EKA2L1_LIBRETRO=1)
+    set(EKA2L1_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+    set(EKA2L1_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    if(LIBRETRO_ENABLE_SCRIPTING)
+        set(EKA2L1_ENABLE_SCRIPTING_ABILITY ON CACHE BOOL "" FORCE)
+    else()
+        set(EKA2L1_ENABLE_SCRIPTING_ABILITY OFF CACHE BOOL "" FORCE)
+    endif()
+    set(EKA2L1_BUILD_PATCH OFF CACHE BOOL "" FORCE)
+    set(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE OFF CACHE BOOL "" FORCE)
+    # The vendored copies of {fmt} (used directly + transitively through
+    # spdlog and dynarmic) predate Clang 16's stricter `consteval` evaluation
+    # of FMT_STRING macros. Forcing FMT_USE_CONSTEVAL=0 disables the broken
+    # static check at the cost of slightly weaker format-string validation;
+    # see the gating block in src/external/fmt/include/fmt/base.h. Do NOT
+    # also set FMT_ENFORCE_COMPILE_STRING because fmt checks it with #ifdef
+    # (truthy regardless of value) and that would fire a static_assert.
+    add_compile_definitions(FMT_USE_CONSTEVAL=0)
+endif()
 
 set (CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 set (ROOT ${CMAKE_CURRENT_SOURCE_DIR})
@@ -61,7 +89,9 @@ else()
     set(ENABLE_DISCORD_RICH_PRESENCE 0)
 endif()
 
-add_subdirectory(src/patch)
+if (NOT LIBRETRO)
+    add_subdirectory(src/patch)
+endif()
 add_subdirectory(src/external)
 add_subdirectory(src/emu)
 
@@ -72,4 +102,8 @@ endif()
 if (EKA2L1_BUILD_TESTS)
     enable_testing()
     add_subdirectory(src/tests)
+endif()
+
+if (LIBRETRO)
+    add_subdirectory(libretro)
 endif()

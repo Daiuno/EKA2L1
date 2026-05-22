@@ -197,6 +197,20 @@ namespace eka2l1 {
         };
 
         void setup_log(std::shared_ptr<base_logger> gui_logger) {
+            if (already_setup) {
+                return;
+            }
+
+            std::vector<spdlog::sink_ptr> sinks;
+
+            color_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
+            sinks.push_back(color_dist_sink);
+
+#if defined(EKA2L1_LIBRETRO)
+            // Libretro / iOS: do not open "EKA2L1.log" in the process cwd.
+            // The cwd is often outside the app sandbox; basic_file_sink_mt
+            // can block or throw (spdlog_ex) and crash the host app.
+#else
             const char *log_file_name = "EKA2L1.log";
             const char *log_file_name_prev = "EKA2L1_TakeThis.log";
 
@@ -204,18 +218,14 @@ namespace eka2l1 {
                 common::move_file(log_file_name, log_file_name_prev);
             }
 
-            std::vector<spdlog::sink_ptr> sinks;
-
 #if EKA2L1_PLATFORM(WIN32)
             DeleteFileA(log_file_name);
 #else
             remove(log_file_name);
 #endif
 
-            color_dist_sink = std::make_shared<spdlog::sinks::dist_sink_mt>();
-
-            sinks.push_back(color_dist_sink);
             sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(log_file_name));
+#endif
 
 #ifdef _MSC_VER
             sinks.push_back(std::make_shared<spdlog::sinks::msvc_sink_st>());

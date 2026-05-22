@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Shared declarations for the EKA2L1 libretro core. Anything that crosses
+// translation-unit boundaries lives here so we keep libretro.cpp focused on
+// the public 18 entry points.
+
+#pragma once
+
+#include <libretro.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+
+namespace eka2l1 {
+class system;
+
+namespace config {
+    struct state;
+    class app_settings;
+}
+
+namespace drivers {
+    class graphics_driver;
+    class audio_driver;
+    class sensor_driver;
+}
+}
+
+namespace eka2l1::libretro {
+
+// Forward declarations -----------------------------------------------------
+class libretro_emu_window;
+class libretro_audio_driver;
+
+// Frontend callbacks (filled in by libretro.cpp's `retro_set_*`)
+extern retro_environment_t        env_cb;
+extern retro_video_refresh_t      video_cb;
+extern retro_audio_sample_t       audio_cb;
+extern retro_audio_sample_batch_t audio_batch_cb;
+extern retro_input_poll_t         input_poll_cb;
+extern retro_input_state_t        input_state_cb;
+
+extern retro_log_printf_t         log_cb;
+
+// Render context ----------------------------------------------------------
+extern retro_hw_render_callback   hw_render;
+
+// Global core state -------------------------------------------------------
+struct core_state {
+    std::unique_ptr<eka2l1::system>              symsys;
+    std::unique_ptr<eka2l1::drivers::graphics_driver> graphics_driver;
+    std::unique_ptr<libretro_audio_driver>       audio_driver;
+    std::unique_ptr<eka2l1::drivers::sensor_driver> sensor_driver;
+    std::unique_ptr<libretro_emu_window>         window;
+    std::unique_ptr<eka2l1::config::app_settings> app_settings;
+
+    eka2l1::config::state *config = nullptr;
+
+    bool game_loaded   = false;
+    bool stage_two_done = false;
+    bool gl_ready      = false;
+    bool first_frame   = true;
+
+    std::string system_dir;
+    std::string save_dir;
+    std::string content_path;
+
+    // Deferred-launch description for `retro_load_game`.
+    //
+    // We can't fully install/launch from inside `retro_load_game` because the
+    // GL context isn't live yet (the frontend wires it via
+    // `retro_hw_render_callback::context_reset`). The work is instead replayed
+    // inside `retro_run` once `stage_two_done == true`.
+    enum class pending_action {
+        none = 0,
+        launch_uid,     // path = `uid:0xXXXXXXXX`        — launch installed app.
+        install_pkg,    // path = `pkg:/abs/path.sis|.app` — install .sis + autorun.
+        install_ngage,  // path = `ngage:/abs/folder`     — install N-Gage card + autorun.
+        autoexec_path,  // path = raw `.sis/.app/.n-gage` — same as install_pkg, kept for
+                        // clarity of the user-visible content path.
+    };
+    pending_action launch_action = pending_action::none;
+    std::string    launch_arg;          // payload (path or "0x...").
+    std::uint32_t  target_app_uid = 0;  // resolved app UID for launch_uid /
+                                        // last-installed package.
+
+    // Current video output size (filled by the emu_window on resize).
+    std::uint32_t fb_width  = 640;
+    std::uint32_t fb_height = 480;
+
+    // Temporary engine session owned by retro_eka2l1_* when the frontend has
+    // not called retro_load_game yet. Refcount allows nested extension calls.
+    bool extension_session_owned = false;
+    int  extension_session_refs  = 0;
+
+    std::mutex lock;
+};
+
+// Persisted config for stage_one (survives extension teardown of symsys).
+eka2l1::config::state &extension_config_storage();
+
+core_state &state();
+
+// Drain all pending GL command lists (must run on the libretro main thread).
+std::size_t pump_all_pending_graphics(core_state &st);
+
+// Logging helper (cheap, ASCII-only) --------------------------------------
+#define EKA2L1_LR_LOG(level, ...)                                \
+    do {                                                         \
+        if (eka2l1::libretro::log_cb) {                          \
+            eka2l1::libretro::log_cb((level), __VA_ARGS__);      \
+        } else {                                                 \
+            std::fprintf(stderr, __VA_ARGS__);                   \
+        }                                                        \
+    } while (0)
+
+// Step-by-step tracing is intentionally opt-in; enabling it in normal runs
+// floods the iOS log because retro_run is called once per frame.
+#if defined(EKA2L1_LR_ENABLE_TRACE)
+#define EKA2L1_LR_TRACE(...)                                     \
+    EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr][trace] " __VA_ARGS__)
+#else
+#define EKA2L1_LR_TRACE(...) do {} while (0)
+#endif
+
+} // namespace eka2l1::libretro
