@@ -89,9 +89,9 @@ else()
     set(ENABLE_DISCORD_RICH_PRESENCE 0)
 endif()
 
-if (NOT LIBRETRO)
-    add_subdirectory(src/patch)
-endif()
+# Patch payloads are copied/built into ${CMAKE_BINARY_DIR}/bin/patch for every
+# configuration (including libretro). iOS packaging reads from there.
+add_subdirectory(src/patch)
 add_subdirectory(src/external)
 add_subdirectory(src/emu)
 

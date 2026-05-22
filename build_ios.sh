@@ -86,7 +86,6 @@ cmake \
     -DEKA2L1_BUILD_TOOLS=OFF \
     -DEKA2L1_BUILD_TESTS=OFF \
     -DEKA2L1_ENABLE_SCRIPTING_ABILITY="$SCRIPTING_CMAKE" \
-    -DEKA2L1_BUILD_PATCH=OFF \
     . -B"$BUILD_DIR"
 
 # -----------------------------------------------------------------------------
@@ -95,6 +94,13 @@ cmake \
 echo "[3/6] Compiling eka2l1_libretro..."
 CPU_COUNT=$(sysctl -n hw.ncpu)
 cmake --build "$BUILD_DIR" --target eka2l1_libretro --config Release -j"$CPU_COUNT"
+
+# Symbian patch DLLs live under src/patch/*/group/ and are staged into
+# ${BUILD_DIR}/bin/patch by the CMake custom targets (goommonitor is last in
+# the dependency chain). Set EKA2L1_BUILD_PATCH=ON if you have a Symbian SDK
+# and want to rebuild them from source instead of using the vendored binaries.
+echo "[3.5/6] Staging patch payloads from src/patch..."
+cmake --build "$BUILD_DIR" --target goommonitor --config Release -j"$CPU_COUNT"
 
 # -----------------------------------------------------------------------------
 # Step 4 — Locate the produced dylib.
@@ -121,7 +127,8 @@ install_name_tool -id "@rpath/$FRAMEWORK_NAME/$TARGET_BINARY" "$FRAMEWORK_DIR/$T
 # Bundle the runtime resources the core looks up via dladdr() at boot:
 #   - compat/      (yaml device profiles)
 #   - patch/       (compiled Symbian DLL replacements)
-#   - scripts/     (Lua compatibility scripts; copied for Android layout parity)
+#   - scripts/     (Lua compat fixes from src/scripts/ + eka2l1 API from
+#                   src/emu/scripting/lua/eka2l1 when scripting is enabled)
 #   - Assets/      (default GL shaders + MIDI banks)
 #
 # IMPORTANT: the data folder is named `Assets/` (capitalised, distinct from
@@ -137,9 +144,7 @@ install_name_tool -id "@rpath/$FRAMEWORK_NAME/$TARGET_BINARY" "$FRAMEWORK_DIR/$T
 # knows about this rename and reads from `Assets/` while still seeding the
 # runtime `storage_dir/resources/` directory the engine expects.
 #
-# `LIBRETRO=ON` disables EKA2L1's Symbian patch build, so prefer already-built
-# patch payloads from the CMake build tree and fall back to the Android runtime
-# payload when present.
+# Patch payloads are staged from src/patch via the CMake custom targets above.
 echo "[4.5/6] Bundling runtime resources..."
 if [ -d "miscs/compat" ]; then
     rm -rf "$FRAMEWORK_DIR/compat"
@@ -152,18 +157,29 @@ fi
 if [ -d "$BUILD_DIR/bin/patch" ] && [ -n "$(ls -A "$BUILD_DIR/bin/patch" 2>/dev/null)" ]; then
     rm -rf "$FRAMEWORK_DIR/patch"
     cp -R "$BUILD_DIR/bin/patch" "$FRAMEWORK_DIR/patch"
-elif [ -d "EKA2L1_Android/patch" ] && [ -n "$(ls -A "EKA2L1_Android/patch" 2>/dev/null)" ]; then
-    rm -rf "$FRAMEWORK_DIR/patch"
-    cp -R "EKA2L1_Android/patch" "$FRAMEWORK_DIR/patch"
 fi
 if [ ! -d "$FRAMEWORK_DIR/patch" ]; then
     echo "WARNING: no patch/ payload was bundled. Some Symbian services may rely on patched DLLs." >&2
 elif ! find "$FRAMEWORK_DIR/patch" -iname "*.dll" -print -quit | grep -q .; then
-    echo "WARNING: bundled patch/ contains no .dll files; verify your Android/runtime patch payload." >&2
+    echo "WARNING: bundled patch/ contains no .dll files; run the goommonitor patch target or set EKA2L1_BUILD_PATCH=ON with a Symbian SDK." >&2
 fi
-if [ -d "EKA2L1_Android/scripts" ] && [ -n "$(ls -A "EKA2L1_Android/scripts" 2>/dev/null)" ]; then
-    rm -rf "$FRAMEWORK_DIR/scripts"
-    cp -R "EKA2L1_Android/scripts" "$FRAMEWORK_DIR/scripts"
+# Lua scripts: match the Android assets layout — eka2l1 API stdlib first, then
+# game-specific compat fixes. Compat scripts require('eka2l1.*') modules.
+if [ "$SCRIPTING_CMAKE" = "ON" ]; then
+    EKA2L1_LUA_SRC="src/emu/scripting/lua/eka2l1"
+    EKA2L1_LUA_STAGED="$BUILD_DIR/bin/scripts/eka2l1"
+    if [ -d "$EKA2L1_LUA_STAGED" ] && [ -n "$(ls -A "$EKA2L1_LUA_STAGED" 2>/dev/null)" ]; then
+        rm -rf "$FRAMEWORK_DIR/scripts"
+        cp -R "$BUILD_DIR/bin/scripts" "$FRAMEWORK_DIR/scripts"
+    elif [ -d "$EKA2L1_LUA_SRC" ]; then
+        rm -rf "$FRAMEWORK_DIR/scripts"
+        mkdir -p "$FRAMEWORK_DIR/scripts"
+        cp -R "$EKA2L1_LUA_SRC" "$FRAMEWORK_DIR/scripts/eka2l1"
+    fi
+fi
+if [ -d "src/scripts" ] && [ -n "$(ls -A "src/scripts" 2>/dev/null)" ]; then
+    mkdir -p "$FRAMEWORK_DIR/scripts"
+    cp -R "src/scripts/." "$FRAMEWORK_DIR/scripts/"
 fi
 
 cat > "$FRAMEWORK_DIR/Info.plist" <<'PLIST'
