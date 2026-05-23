@@ -261,19 +261,9 @@ void render_frame() {
         eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
     }
 
-    // Drain everything the OS thread queued since the last `retro_run`.
-    // Symbian's animation_scheduler runs `scr->redraw()` from inside
-    // `symsys->loop()` whenever apps request a redraw; those commands sit
-    // in the queue until we pump them here. This is the libretro
-    // equivalent of `graphics_driver->run()` in Qt/Android.
+    // Symbian's animation_scheduler and dispatch UpdateScreen queue GL work
+    // during symsys->loop(); drain it here before compositing.
     pump_all_pending_graphics(st);
-
-    // CPU-buffer (DSA) games don't go through WServ; we mirror their
-    // chunk into dsa_texture and blit it onto screen_texture so the
-    // composite below can stay rate-agnostic. The function early-outs
-    // when the buffer hasn't changed (bit-identical to the last upload)
-    // — that's the common case for static frames and is essentially free.
-    upload_cpu_screen_buffer_to_gpu();
 
     // Composite latest screen_texture onto the libretro HW framebuffer.
     refresh_hw_framebuffer_binding();

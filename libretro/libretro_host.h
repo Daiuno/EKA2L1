@@ -5,10 +5,13 @@
 
 namespace eka2l1::libretro {
 
-// Libretro: run Symbian CPU + WServ redraw on the main thread (GLES is main-thread only on iOS).
+// Libretro: Symbian CPU runs on a background OS thread; GLES is pumped on the
+// libretro main thread inside render_frame(). Never call symsys->loop() on the
+// main thread — sync GL commands (create_bitmap, etc.) block until the pump
+// runs, which only happens after loop() returns → deadlock.
 void tick_symbian_on_main_thread();
 
-// Legacy background OS thread (unused in libretro builds).
+// Background OS thread running symsys->loop() continuously (dyncom + dynarmic).
 void start_os_thread();
 void stop_os_thread();
 

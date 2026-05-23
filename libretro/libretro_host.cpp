@@ -281,9 +281,7 @@ std::size_t wait_for_os_display_pass() {
 }
 
 void tick_symbian_on_main_thread() {
-    // Deprecated: running symsys->loop() on the libretro main thread
-    // would block RetroArch (one quantum can run millions of ARM
-    // instructions). CPU emulation lives on the OS thread.
+    // symsys->loop() must stay on the OS thread (see libretro_host.h).
 }
 
 void start_os_thread() {

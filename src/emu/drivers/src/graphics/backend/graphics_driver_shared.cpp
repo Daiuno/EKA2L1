@@ -25,6 +25,8 @@
 #include <drivers/graphics/buffer.h>
 #include <drivers/graphics/shader.h>
 
+#include <vector>
+
 #include <glad/glad.h>
 
 namespace eka2l1::drivers {
@@ -235,8 +237,36 @@ namespace eka2l1::drivers {
 
         translate_bpp_to_format(bmp->bpp, internal_format, data_format, data_type, is_stricted());
 
+#if defined(EKA2L1_LIBRETRO)
+        // iOS libretro allocates 32 bpp bitmaps as RGBA (see translate_bpp_to_format)
+        // but Symbian screen chunks are BGRX. Convert once here so every path
+        // (WServ dispatch UpdateScreen, flexible_post, libretro upload) gets
+        // correct colours without duplicating logic in each caller.
+        const void *upload_ptr = data;
+        std::vector<std::uint8_t> rgba_upload;
+        if (bmp->bpp == 32 && data_format == texture_format::rgba && data && dim.x > 0 && dim.y > 0) {
+            const std::size_t pixels =
+                static_cast<std::size_t>(dim.x) * static_cast<std::size_t>(dim.y);
+            const std::size_t need = pixels * 4U;
+            if (size >= need) {
+                rgba_upload.resize(need);
+                const auto *src = static_cast<const std::uint8_t *>(data);
+                for (std::size_t i = 0; i < need; i += 4U) {
+                    rgba_upload[i + 0] = src[i + 2];
+                    rgba_upload[i + 1] = src[i + 1];
+                    rgba_upload[i + 2] = src[i + 0];
+                    rgba_upload[i + 3] = 255;
+                }
+                upload_ptr = rgba_upload.data();
+            }
+        }
+
+        bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), pixels_per_line,
+            data_format, data_type, upload_ptr, 0, 4);
+#else
         bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), pixels_per_line,
             data_format, data_type, data, 0, 4);
+#endif
 
         if (bmp->bpp == 12) {
             bmp->tex->set_channel_swizzle({ channel_swizzle::green, channel_swizzle::blue,
