@@ -245,6 +245,18 @@ public:
     // process for our purposes), not per ARMul_State (which tracks CPU core state).
     std::unordered_map<std::uint32_t, std::size_t> instruction_cache;
 
+    // Direct-mapped PC → translated-block offset cache. Avoids unordered_map::find on
+    // every basic-block boundary (the hot path for dyncom IR interpretation).
+    struct fast_icache_entry {
+        std::uint32_t tag = 0;
+        std::size_t offset = 0;
+    };
+
+    static constexpr std::size_t FAST_ICACHE_SIZE = 16384;
+    static constexpr std::size_t FAST_ICACHE_MASK = FAST_ICACHE_SIZE - 1;
+
+    std::array<fast_icache_entry, FAST_ICACHE_SIZE> fast_instruction_cache{};
+
 private:
     void ResetMPCoreCP15Registers();
     eka2l1::arm::dyncom_core *core;

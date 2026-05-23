@@ -857,6 +857,12 @@ static int InterpreterTranslateBlock(ARMul_State *cpu, std::size_t &bb_start, st
 
     cpu->instruction_cache[pc_start] = bb_start;
 
+    {
+        const auto idx = (pc_start >> 2) & ARMul_State::FAST_ICACHE_MASK;
+        cpu->fast_instruction_cache[idx].tag = pc_start;
+        cpu->fast_instruction_cache[idx].offset = bb_start;
+    }
+
     return KEEP_GOING;
 }
 
@@ -874,6 +880,12 @@ static int InterpreterTranslateSingle(ARMul_State *cpu, std::size_t &bb_start, s
     }
 
     cpu->instruction_cache[pc_start] = bb_start;
+
+    {
+        const auto idx = (pc_start >> 2) & ARMul_State::FAST_ICACHE_MASK;
+        cpu->fast_instruction_cache[idx].tag = pc_start;
+        cpu->fast_instruction_cache[idx].offset = bb_start;
+    }
 
     return KEEP_GOING;
 }
@@ -903,6 +915,24 @@ static int clz(unsigned int x) {
     return n;
 }
 
+static inline bool lookup_translated_block(ARMul_State *cpu, std::uint32_t pc, std::size_t &out_ptr) {
+    const auto &entry = cpu->fast_instruction_cache[(pc >> 2) & ARMul_State::FAST_ICACHE_MASK];
+    if (entry.tag == pc) {
+        out_ptr = entry.offset;
+        return true;
+    }
+
+    const auto itr = cpu->instruction_cache.find(pc);
+    if (itr == cpu->instruction_cache.end()) {
+        return false;
+    }
+
+    out_ptr = itr->second;
+    cpu->fast_instruction_cache[(pc >> 2) & ARMul_State::FAST_ICACHE_MASK].tag = pc;
+    cpu->fast_instruction_cache[(pc >> 2) & ARMul_State::FAST_ICACHE_MASK].offset = out_ptr;
+    return true;
+}
+
 unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
 #undef RM
 #undef RS
@@ -922,9 +952,17 @@ unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
 #define SET_PC (cpu->Reg[15] = cpu->Reg[15] + 8 + inst_cream->signed_immed_24)
 #define SHIFTER_OPERAND inst_cream->shtop_func(cpu, inst_cream->shifter_operand)
 
+#define ALIGN_PC()                          \
+    do {                                    \
+        if (cpu->TFlag)                     \
+            cpu->Reg[15] &= 0xfffffffe;     \
+        else                                \
+            cpu->Reg[15] &= 0xfffffffc;     \
+    } while (0)
+
 #define FETCH_INST                                 \
     if (inst_base->br != TransExtData::NON_BRANCH) \
-        goto DISPATCH;                             \
+        goto FAST_OR_DISPATCH;                   \
     inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr]
 
 #define INC_PC(l) ptr += (((sizeof(arm_inst) + l + 7) >> 3) << 3)
@@ -1349,7 +1387,7 @@ unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
     case 201:                                  \
         goto BLX_1_THUMB;                      \
     case 202:                                  \
-        goto DISPATCH;                         \
+        goto FAST_OR_DISPATCH;                         \
     case 203:                                  \
         goto INIT_INST_LENGTH;                 \
     case 204:                                  \
@@ -1588,6 +1626,14 @@ unsigned InterpreterMainLoop(ARMul_State *cpu, std::uint32_t &num_instrs) {
     std::size_t ptr;
 
     LOAD_NZCVT;
+FAST_OR_DISPATCH : {
+    ALIGN_PC();
+    if (lookup_translated_block(cpu, cpu->Reg[15], ptr)) {
+        inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
+        GOTO_NEXT_INST;
+    }
+    goto DISPATCH;
+}
 DISPATCH : {
     if (!cpu->NirqSig) {
         if (!(cpu->Cpsr & 0x80)) {
@@ -1595,21 +1641,16 @@ DISPATCH : {
         }
     }
 
-    if (cpu->TFlag)
-        cpu->Reg[15] &= 0xfffffffe;
-    else
-        cpu->Reg[15] &= 0xfffffffc;
+    ALIGN_PC();
 
-    // Find the cached instruction cream, otherwise translate it...
-    auto itr = cpu->instruction_cache.find(cpu->Reg[15]);
-    if (itr != cpu->instruction_cache.end()) {
-        ptr = itr->second;
-    } else if (cpu->NumInstrsToExecute != 1) {
-        if (InterpreterTranslateBlock(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
-            goto END;
-    } else {
-        if (InterpreterTranslateSingle(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
-            goto END;
+    if (!lookup_translated_block(cpu, cpu->Reg[15], ptr)) {
+        if (cpu->NumInstrsToExecute != 1) {
+            if (InterpreterTranslateBlock(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
+                goto END;
+        } else {
+            if (InterpreterTranslateSingle(cpu, ptr, cpu->Reg[15]) == FETCH_EXCEPTION)
+                goto END;
+        }
     }
 
     inst_base = (arm_inst *)&cpu->trans_cache_buf[ptr];
@@ -1641,7 +1682,7 @@ ADC_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(adc_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -1687,7 +1728,7 @@ ADD_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(add_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -1720,7 +1761,7 @@ AND_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(and_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -1736,11 +1777,11 @@ BBL_INST : {
         }
         SET_PC;
         INC_PC(sizeof(bbl_inst));
-        goto DISPATCH;
+        goto FAST_OR_DISPATCH;
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(bbl_inst));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 BIC_INST : {
     bic_inst *inst_cream = (bic_inst *)inst_base->component;
@@ -1764,7 +1805,7 @@ BIC_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(bic_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -1785,7 +1826,7 @@ BKPT_INST : {
         LOAD_NZCVT;
 
         if (cpu->Reg[15] != pc) {
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
 
@@ -1815,11 +1856,11 @@ BLX_INST : {
             cpu->Reg[15] = cpu->Reg[15] + 8 + signed_int + (BIT(inst, 24) << 1);
         }
         INC_PC(sizeof(blx_inst));
-        goto DISPATCH;
+        goto FAST_OR_DISPATCH;
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(blx_inst));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 
 BX_INST:
@@ -1843,12 +1884,12 @@ BXJ_INST : {
         cpu->TFlag = address & 1;
         cpu->Reg[15] = address & 0xfffffffe;
         INC_PC(sizeof(bx_inst));
-        goto DISPATCH;
+        goto FAST_OR_DISPATCH;
     }
 
     cpu->Reg[15] += cpu->GetInstructionSize();
     INC_PC(sizeof(bx_inst));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 
 CDP_INST : {
@@ -1962,7 +2003,7 @@ CPY_INST : {
         RD = SHIFTER_OPERAND;
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(mov_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -1993,7 +2034,7 @@ EOR_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(eor_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2072,7 +2113,7 @@ LDM_INST : {
 
         if (BIT(inst, 15)) {
             INC_PC(sizeof(ldst_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2109,7 +2150,7 @@ LDR_INST : {
         cpu->TFlag = value & 0x1;
         cpu->Reg[15] &= 0xFFFFFFFE;
         INC_PC(sizeof(ldst_inst));
-        goto DISPATCH;
+        goto FAST_OR_DISPATCH;
     }
 
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2130,7 +2171,7 @@ LDRCOND_INST : {
             cpu->TFlag = value & 0x1;
             cpu->Reg[15] &= 0xFFFFFFFE;
             INC_PC(sizeof(ldst_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2398,7 +2439,7 @@ MOV_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(mov_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2538,7 +2579,7 @@ MVN_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(mvn_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2571,7 +2612,7 @@ ORR_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(orr_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2790,7 +2831,7 @@ RFE_INST : {
     cpu->Reg[15] = cpu->ReadMemory32(address + 4);
 
     INC_PC(sizeof(ldst_inst));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 
 RSB_INST : {
@@ -2819,7 +2860,7 @@ RSB_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(rsb_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2853,7 +2894,7 @@ RSC_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(rsc_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -2994,7 +3035,7 @@ SBC_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(sbc_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -3790,7 +3831,7 @@ SUB_INST : {
         }
         if (inst_cream->Rd == 15) {
             INC_PC(sizeof(sub_inst));
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
     cpu->Reg[15] += cpu->GetInstructionSize();
@@ -3818,7 +3859,7 @@ SWI_INST : {
         LOAD_NZCVT;
 
         if (current_pc != cpu->Reg[15]) {
-            goto DISPATCH;
+            goto FAST_OR_DISPATCH;
         }
     }
 
@@ -4268,7 +4309,7 @@ B_2_THUMB : {
     b_2_thumb *inst_cream = (b_2_thumb *)inst_base->component;
     cpu->Reg[15] = cpu->Reg[15] + 4 + inst_cream->imm;
     INC_PC(sizeof(b_2_thumb));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 B_COND_THUMB : {
     b_cond_thumb *inst_cream = (b_cond_thumb *)inst_base->component;
@@ -4279,7 +4320,7 @@ B_COND_THUMB : {
         cpu->Reg[15] += 2;
 
     INC_PC(sizeof(b_cond_thumb));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 BL_1_THUMB : {
     bl_1_thumb *inst_cream = (bl_1_thumb *)inst_base->component;
@@ -4295,7 +4336,7 @@ BL_2_THUMB : {
     cpu->Reg[15] = (cpu->Reg[14] + inst_cream->imm);
     cpu->Reg[14] = tmp;
     INC_PC(sizeof(bl_2_thumb));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 BLX_1_THUMB : {
     // BLX 1 for armv5t and above
@@ -4305,7 +4346,7 @@ BLX_1_THUMB : {
     cpu->Reg[14] = ((tmp + 2) | 1);
     cpu->TFlag = 0;
     INC_PC(sizeof(blx_1_thumb));
-    goto DISPATCH;
+    goto FAST_OR_DISPATCH;
 }
 
 UQADD8_INST:

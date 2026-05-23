@@ -47,7 +47,7 @@ std::atomic<bool> g_os_thread_started{false};
 // dyncom executes far fewer ARM instructions per wall-clock second than
 // dynarmic. Batching several Symbian scheduler quanta per OS-thread spin
 // helps the interpreter keep pace with real-time audio/video.
-constexpr int kDyncomLoopsPerSpin  = 16;
+constexpr int kDyncomLoopsPerSpin  = 64;
 constexpr int kDynarmicLoopsPerSpin = 1;
 
 const char *thread_state_name(const eka2l1::kernel::thread_state value) {
@@ -245,13 +245,9 @@ void os_thread_main() {
         if (!current_thread) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } else if (insn_delta_safe == 0) {
-            if (dyncom_mode) {
-                // Brief pause so the libretro main thread can pump GL/audio
-                // when the interpreter is waiting on kernel HLE/SVC work.
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-            } else {
-                std::this_thread::yield();
-            }
+            // Yield instead of sleeping: dyncom HLE/SVC stalls should not
+            // block the main thread from pumping GL for tens of microseconds.
+            std::this_thread::yield();
         }
 
         if (st.symsys->should_exit()) {

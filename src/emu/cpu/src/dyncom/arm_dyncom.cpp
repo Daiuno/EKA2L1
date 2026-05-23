@@ -157,13 +157,42 @@ namespace eka2l1::arm {
         mem_cache_.flush();
     }
 
+    namespace {
+        void invalidate_pc_cache_range(ARMul_State *state, std::uint32_t start, std::uint32_t end) {
+            for (auto it = state->instruction_cache.begin(); it != state->instruction_cache.end();) {
+                if (it->first >= start && it->first < end) {
+                    it = state->instruction_cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+
+            for (auto &entry : state->fast_instruction_cache) {
+                if (entry.tag >= start && entry.tag < end) {
+                    entry.tag = 0;
+                }
+            }
+        }
+    } // namespace
+
     void dyncom_core::clear_instruction_cache() {
         state_->instruction_cache.clear();
         state_->trans_cache_buf_top = 0;
+
+        for (auto &entry : state_->fast_instruction_cache) {
+            entry.tag = 0;
+        }
     }
 
     void dyncom_core::imb_range(address addr, std::size_t size) {
-        clear_instruction_cache();
+        if (size == 0) {
+            return;
+        }
+
+        const std::uint32_t start = static_cast<std::uint32_t>(addr);
+        const std::uint32_t end = start + static_cast<std::uint32_t>(size);
+
+        invalidate_pc_cache_range(state_.get(), start, end);
     }
 
     std::uint32_t dyncom_core::get_num_instruction_executed() {

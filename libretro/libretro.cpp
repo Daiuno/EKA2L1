@@ -395,6 +395,14 @@ RETRO_API void retro_run(void) {
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: poll_input", static_cast<unsigned long long>(frame));
+
+    // Dyncom runs on a background OS thread that may block on sync GL
+    // commands. Pump the queue early so the interpreter is not stalled until
+    // render_frame() at the end of this retro_run tick.
+    if (st.stage_two_done && options().cpu_backend == 0 && st.graphics_driver) {
+        pump_all_pending_graphics(st);
+    }
+
     poll_input();
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));
