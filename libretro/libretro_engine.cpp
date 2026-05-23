@@ -136,6 +136,7 @@ bool engine_stage_one(core_state &st) {
     cfg.device = options().device_index;
     st.config = &cfg;
     set_luajit_runtime_mode(use_jit_backend);
+    apply_options_to_runtime(st);
 
     st.app_settings = std::make_unique<eka2l1::config::app_settings>(&cfg);
 
@@ -294,6 +295,7 @@ bool engine_stage_two(core_state &st) {
 
     setup_input_bridge(st);
 
+    apply_options_to_runtime(st);
     st.stage_two_done = true;
     return true;
 }

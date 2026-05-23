@@ -55,6 +55,23 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
         "0",
     },
     {
+        "eka2l1_screen_buffer_sync",
+        "Screen Buffer Sync",
+        "Screen Buffer Sync",
+        "After each WServ redraw, read the GPU framebuffer back into the CPU "
+        "screen chunk. 'Preferred' enables this on EKA1 (Symbian 6/7) devices "
+        "only; 'Off' is recommended for libretro performance on EKA2.",
+        NULL,
+        "video",
+        {
+            {"preferred", "Preferred (EKA1 only)"},
+            {"off",       "Off (recommended)"},
+            {"on",        "On (always)"},
+            {NULL, NULL},
+        },
+        "preferred",
+    },
+    {
         "eka2l1_nearest_neighbour",
         "Nearest-Neighbour Filter",
         "Nearest-Neighbour Filter",

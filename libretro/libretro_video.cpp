@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Libretro HW (OpenGL ES) bridge. GLES lives on the libretro main thread only:
-// RetroArch owns the context and composites after video_cb. A background
-// graphics thread would contend for the same GLES context on iOS and stall
-// the runloop at 0% CPU.
+// Libretro HW (OpenGL ES) bridge.
+//
+// Threading model
+// ---------------
+// EKA2L1's standalone Qt/Android frontends use *three* threads:
+//
+//   * UI thread — Qt event loop or Android Looper.
+//   * Graphics thread — owns the GL context, runs `graphics_driver->run()`
+//     in an infinite loop, draining the GL command queue as fast as the
+//     OS thread fills it.
+//   * OS thread — runs `symsys->loop()` continuously. Symbian's window
+//     server animation_scheduler periodically calls `scr->redraw(driver)`
+//     from inside that loop, which enqueues GL commands without ever
+//     blocking on the graphics thread.
+//
+// In libretro the GLES context is owned by the frontend's video thread and
+// is only valid inside `retro_run`/`context_reset`/`context_destroy`. We
+// therefore collapse "graphics thread + UI thread" onto the libretro main
+// thread: every `retro_run` we drain whatever the OS thread has queued and
+// composite the latest screen onto the HW framebuffer.
+//
+// Critically we never wait for the OS thread to finish a redraw, never
+// force a redraw flag from libretro, and never call `glFinish()`. All
+// three of those were per-frame stalls that capped throughput well below
+// 60 FPS on iOS even when the actual ARM emulation had headroom.
 
 #include "libretro_video.h"
-#include "libretro_emu_window.h"
-#include "libretro_host.h"
+#include "libretro_emu_window.h" // libretro_emu_window methods used by sync_swapchain_size_from_geometry
 #include "libretro_internal.h"
 #include "libretro_screen.h"
 
@@ -228,37 +248,49 @@ void render_frame() {
         return;
     }
 
-    // Frontend FBO may change every frame; bind before GL work.
     refresh_hw_framebuffer_binding();
     sync_swapchain_size_from_geometry(st);
 
-    auto *ogl_drv = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(st.graphics_driver.get());
+    auto *ogl_drv = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(
+        st.graphics_driver.get());
+
+    // Immediate-submit lets the main thread service its OWN sync commands
+    // (create_bitmap for dsa_texture etc.) inline instead of round-tripping
+    // through the GL command queue.
     if (ogl_drv) {
-        // GL only on the libretro main thread; drain upload/composite inline.
         eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
     }
 
-    wait_for_os_display_pass();
-    wait_for_dsa_texture_ready();
-
+    // Drain everything the OS thread queued since the last `retro_run`.
+    // Symbian's animation_scheduler runs `scr->redraw()` from inside
+    // `symsys->loop()` whenever apps request a redraw; those commands sit
+    // in the queue until we pump them here. This is the libretro
+    // equivalent of `graphics_driver->run()` in Qt/Android.
     pump_all_pending_graphics(st);
 
-    // Many Symbian apps use WServ UpdateScreen (CPU buffer), not only window redraw.
+    // CPU-buffer (DSA) games don't go through WServ; we mirror their
+    // chunk into dsa_texture and blit it onto screen_texture so the
+    // composite below can stay rate-agnostic. The function early-outs
+    // when the buffer hasn't changed (bit-identical to the last upload)
+    // — that's the common case for static frames and is essentially free.
     upload_cpu_screen_buffer_to_gpu();
 
+    // Composite latest screen_texture onto the libretro HW framebuffer.
     refresh_hw_framebuffer_binding();
     composite_screen_to_hw_fbo();
-
-    pump_all_pending_graphics(st);
 
     if (ogl_drv) {
         eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
     }
 
-    glFinish();
-
+    // Reset GL bindings the frontend cares about. This used to be followed
+    // by `glFinish()` "just in case" — that single call cost 5–10 ms per
+    // frame on iOS GLES because it serialises the entire GPU pipeline.
+    // RetroArch already handles framebuffer ownership transitions; an
+    // implicit driver flush at video_cb is sufficient.
     refresh_hw_framebuffer_binding();
-    glViewport(0, 0, static_cast<GLsizei>(st.fb_width), static_cast<GLsizei>(st.fb_height));
+    glViewport(0, 0,
+        static_cast<GLsizei>(st.fb_width), static_cast<GLsizei>(st.fb_height));
     glUseProgram(0);
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);

@@ -1,6 +1,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Symbian "OS thread" for the libretro core.
+//
+// The standalone Qt and Android frontends both run two background
+// threads: a graphics thread that owns the GL context and runs
+// `graphics_driver->run()` in an infinite loop, and an OS thread that
+// runs `symsys->loop()` continuously. Symbian's window-server
+// animation_scheduler queues `scr->redraw()` from inside the OS thread,
+// and the graphics thread drains the resulting GL command queue.
+//
+// libretro frontends own the GLES context themselves (it's only valid
+// inside `retro_run`/`context_reset`), so we collapse the graphics
+// thread role onto the libretro main thread (see `libretro_video.cpp`).
+// This file owns the OS thread, which now does exactly what Qt and
+// Android do: run `symsys->loop()` and yield. There is no synchronous
+// handshake with the main thread anymore — that used to gate every
+// libretro frame on a full Symbian redraw, capping throughput well
+// below 60 FPS even when CPU emulation had headroom.
+
 #include "libretro_host.h"
 #include "libretro_internal.h"
+#include "libretro_options.h"
 #include "libretro_screen.h"
 
 #include <common/thread.h>
@@ -12,8 +32,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
-#include <mutex>
 #include <string>
 #include <thread>
 
@@ -21,15 +39,16 @@ namespace eka2l1::libretro {
 
 namespace {
 
-std::mutex              g_display_pass_mutex;
-std::condition_variable g_display_pass_cv;
-bool                    g_display_pass_ready = false;
-std::atomic<bool>       g_display_pass_requested{false};
-
 std::thread       g_os_thread;
 std::atomic<bool> g_os_thread_stop{false};
 std::atomic<bool> g_os_thread_running{false};
 std::atomic<bool> g_os_thread_started{false};
+
+// dyncom executes far fewer ARM instructions per wall-clock second than
+// dynarmic. Batching several Symbian scheduler quanta per OS-thread spin
+// helps the interpreter keep pace with real-time audio/video.
+constexpr int kDyncomLoopsPerSpin  = 16;
+constexpr int kDynarmicLoopsPerSpin = 1;
 
 const char *thread_state_name(const eka2l1::kernel::thread_state value) {
     using eka2l1::kernel::thread_state;
@@ -53,45 +72,29 @@ const char *thread_state_name(const eka2l1::kernel::thread_state value) {
 }
 
 const char *svc_name_for_version(const epocver ver, const std::uint32_t ordinal) {
-    if (ordinal == 0x00800000) {
-        return "wait_for_any_request";
-    }
-    if (ordinal == 0x00800001) {
-        return "heap";
-    }
-    if (ordinal == 0x00800002) {
-        return "heap_switch";
-    }
-    if (ordinal == 0x00800005) {
-        return "active_scheduler";
-    }
-    if (ordinal == 0x00800006) {
-        return "set_active_scheduler";
-    }
-    if (ordinal == 0x00800008) {
-        return "trap_handler";
-    }
-    if (ordinal == 0x00800009) {
-        return "set_trap_handler";
-    }
+    if (ordinal == 0x00800000) return "wait_for_any_request";
+    if (ordinal == 0x00800001) return "heap";
+    if (ordinal == 0x00800002) return "heap_switch";
+    if (ordinal == 0x00800005) return "active_scheduler";
+    if (ordinal == 0x00800006) return "set_active_scheduler";
+    if (ordinal == 0x00800008) return "trap_handler";
+    if (ordinal == 0x00800009) return "set_trap_handler";
 
     if (ver >= epocver::epoc10) {
         switch (ordinal) {
             case 0x3A: return "request_signal";
             case 0xDE: return "thread_request_signal";
-            default: return "unknown";
+            default:   return "unknown";
         }
     }
-
     if (ver == epocver::epoc94) {
         switch (ordinal) {
             case 0x3B: return "request_signal";
             case 0xDD: return "thread_request_signal";
             case 0xDE: return "mutex_is_held";
-            default: return "unknown";
+            default:   return "unknown";
         }
     }
-
     if (ver == epocver::epoc93fp1 || ver == epocver::epoc93fp2) {
         switch (ordinal) {
             case 0x3B: return "request_signal";
@@ -105,10 +108,9 @@ const char *svc_name_for_version(const epocver ver, const std::uint32_t ordinal)
             case 0xDC: return "thread_request_signal";
             case 0xDD: return "mutex_is_held";
             case 0xDE: return "leave_start";
-            default: return "unknown";
+            default:   return "unknown";
         }
     }
-
     return "unknown";
 }
 
@@ -119,39 +121,30 @@ void log_os_status(core_state &st, const std::uint64_t os_frame,
         return;
     }
 
-    auto *thread = kern->crr_thread();
-    auto *process = thread ? thread->owning_process() : nullptr;
-    const char *thread_state = thread ? thread_state_name(thread->current_state()) : "none";
-    const std::string thread_name = thread ? thread->name() : "none";
+    auto *thread        = kern->crr_thread();
+    auto *process       = thread ? thread->owning_process() : nullptr;
+    const char *t_state = thread ? thread_state_name(thread->current_state()) : "none";
+    const std::string thread_name  = thread  ? thread->name()  : "none";
     const std::string process_name = process ? process->name() : "none";
-    const std::uint32_t process_uid = process ? process->get_uid() : 0;
-    const int remaining_ticks = thread ? thread->get_remaining_screenticks() : 0;
-    const std::uint32_t last_svc = thread ? thread->last_syscall() : 0;
-    auto *ctx = thread ? &thread->get_thread_context() : nullptr;
-    auto *local_data = thread ? thread->get_local_data() : nullptr;
-    auto *cpu = st.symsys ? st.symsys->get_cpu() : nullptr;
-    const std::uint32_t cpu_pc = cpu ? cpu->get_pc() : 0;
-    const std::uint32_t cpu_lr = cpu ? cpu->get_lr() : 0;
-    const std::uint32_t cpu_r0 = cpu ? cpu->get_reg(0) : 0;
-    const std::uint32_t ctx_pc = ctx ? ctx->get_pc() : 0;
-    const std::uint32_t ctx_lr = ctx ? ctx->get_lr() : 0;
+    const std::uint32_t process_uid    = process ? process->get_uid() : 0;
+    const int           remaining_ticks = thread ? thread->get_remaining_screenticks() : 0;
+    const std::uint32_t last_svc       = thread ? thread->last_syscall() : 0;
+    auto *ctx          = thread ? &thread->get_thread_context() : nullptr;
+    auto *local_data   = thread ? thread->get_local_data() : nullptr;
+    auto *cpu          = st.symsys ? st.symsys->get_cpu() : nullptr;
+    const std::uint32_t cpu_pc      = cpu ? cpu->get_pc() : 0;
+    const std::uint32_t cpu_lr      = cpu ? cpu->get_lr() : 0;
+    const std::uint32_t cpu_r0      = cpu ? cpu->get_reg(0) : 0;
+    const std::uint32_t ctx_pc      = ctx ? ctx->get_pc() : 0;
+    const std::uint32_t ctx_lr      = ctx ? ctx->get_lr() : 0;
     const std::uint32_t trap_handler = local_data ? local_data->trap_handler.ptr_address() : 0;
-    const int leave_depth = thread ? thread->get_leave_depth() : 0;
-    const epocver epoc_version = kern->get_epoc_version();
+    const int           leave_depth  = thread ? thread->get_leave_depth() : 0;
+    const epocver       epoc_version = kern->get_epoc_version();
 
-    std::size_t live_threads = 0;
-    for (const auto &obj : kern->get_thread_list()) {
-        if (obj) {
-            ++live_threads;
-        }
-    }
-
+    std::size_t live_threads   = 0;
     std::size_t live_processes = 0;
-    for (const auto &obj : kern->get_process_list()) {
-        if (obj) {
-            ++live_processes;
-        }
-    }
+    for (const auto &obj : kern->get_thread_list())  { if (obj) ++live_threads; }
+    for (const auto &obj : kern->get_process_list()) { if (obj) ++live_processes; }
 
     EKA2L1_LR_LOG(RETRO_LOG_INFO,
         "[eka2l1-lr] OS status #%llu: insns=%llu zero_streak=%llu thread=\"%s\" "
@@ -161,7 +154,7 @@ void log_os_status(core_state &st, const std::uint64_t os_frame,
         static_cast<unsigned long long>(os_frame),
         static_cast<unsigned long long>(insn_delta),
         static_cast<unsigned long long>(zero_insn_streak),
-        thread_name.c_str(), thread_state, remaining_ticks,
+        thread_name.c_str(), t_state, remaining_ticks,
         process_name.c_str(), process_uid, live_threads, live_processes,
         static_cast<int>(epoc_version), last_svc,
         svc_name_for_version(epoc_version, last_svc),
@@ -176,6 +169,11 @@ void os_thread_main() {
     EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] OS thread started\n");
     g_os_thread_running.store(true, std::memory_order_release);
 
+    std::uint64_t            os_loop_frames   = 0;
+    std::uint64_t            zero_insn_streak = 0;
+    eka2l1::kernel::thread  *last_thread      = nullptr;
+    eka2l1::kernel::process *last_process     = nullptr;
+
     while (!g_os_thread_stop.load(std::memory_order_acquire)) {
         auto &st = state();
         if (!st.symsys || !st.stage_two_done) {
@@ -183,54 +181,77 @@ void os_thread_main() {
             continue;
         }
 
-        st.symsys->loop();
-        const std::uint64_t insn_after = st.symsys->get_cpu()->get_num_instruction_executed();
+        const bool dyncom_mode = (options().cpu_backend == 0);
+        const int  loops_per_spin = dyncom_mode ? kDyncomLoopsPerSpin : kDynarmicLoopsPerSpin;
 
-        static std::uint64_t os_loop_frames = 0;
+        std::uint64_t insn_delta_safe = 0;
+        eka2l1::kernel_system *kern_after = nullptr;
+        eka2l1::kernel::thread *current_thread = nullptr;
+        eka2l1::kernel::process *current_process = nullptr;
+
+        for (int spin = 0; spin < loops_per_spin; ++spin) {
+            // Symbian's animation_scheduler may call `scr->redraw(driver)`
+            // from inside `loop()` whenever apps make window-server requests;
+            // the resulting GL commands sit in the queue until the libretro
+            // main thread pumps them.
+            st.symsys->loop();
+
+            auto *cpu = st.symsys->get_cpu();
+            insn_delta_safe += cpu ? cpu->get_num_instruction_executed() : 0;
+
+            kern_after = st.symsys->get_kernel_system();
+            current_thread  = kern_after ? kern_after->crr_thread() : nullptr;
+            current_process = current_thread ? current_thread->owning_process() : nullptr;
+
+            if (st.symsys->should_exit()) {
+                break;
+            }
+
+            // JIT path: one quantum per spin is enough. For dyncom, keep
+            // chewing through runnable threads until the batch budget is
+            // exhausted or the scheduler goes idle.
+            if (!dyncom_mode) {
+                break;
+            }
+            if (!current_thread) {
+                break;
+            }
+        }
+
         const std::uint64_t os_frame = ++os_loop_frames;
-        // dyncom/dynarmic expose instructions executed by the last run(), not a
-        // monotonic counter. Use the post-loop value directly for this quantum.
-        const std::uint64_t insn_delta_safe = insn_after;
-
-        static std::uint64_t zero_insn_streak = 0;
-        static eka2l1::kernel::thread *last_thread = nullptr;
-        static eka2l1::kernel::process *last_process = nullptr;
-
+        // dyncom/dynarmic expose instructions executed by the last run(),
+        // not a monotonic counter; insn_delta_safe sums the batch.
         if (insn_delta_safe == 0) {
             ++zero_insn_streak;
         } else {
             zero_insn_streak = 0;
         }
 
-        auto *kern = st.symsys->get_kernel_system();
-        auto *current_thread = kern ? kern->crr_thread() : nullptr;
-        auto *current_process = current_thread ? current_thread->owning_process() : nullptr;
-        const bool context_changed =
+        const bool ctx_changed =
             (current_thread != last_thread) || (current_process != last_process);
 
-        if (os_frame <= 5 || context_changed || (os_frame % 300) == 0 ||
-            (zero_insn_streak > 0 && (zero_insn_streak % 600) == 0)) {
+        if (os_frame <= 5 || ctx_changed || (os_frame % 600) == 0 ||
+            (zero_insn_streak > 0 && (zero_insn_streak % 1200) == 0)) {
             log_os_status(st, os_frame, insn_delta_safe, zero_insn_streak);
-            last_thread = current_thread;
+            last_thread  = current_thread;
             last_process = current_process;
         }
 
-        // Redraw must run on the OS thread (same as animation_scheduler), but
-        // GLES pumping/compositing is driven by retro_run. Doing a WServ redraw
-        // on every CPU quantum can block the OS thread behind GL work and starve
-        // timer callbacks once all Symbian threads are waiting.
-        if (g_display_pass_requested.exchange(false, std::memory_order_acq_rel) &&
-            st.gl_ready && st.graphics_driver) {
-            drive_display_frame_on_os_thread();
-        }
-
-        // Match the Qt frontend: keep driving runnable Symbian threads even
-        // when a quantum only executes SVC/HLE work and the ARM instruction
-        // counter does not move. Only sleep when the scheduler has no thread.
+        // Match Qt/Android: keep driving runnable Symbian threads even
+        // when a quantum only executes SVC/HLE work and the ARM
+        // instruction counter doesn't move. Only sleep when the
+        // scheduler has no thread to run. dyncom already batched above,
+        // so avoid an extra yield when we made forward progress.
         if (!current_thread) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         } else if (insn_delta_safe == 0) {
-            std::this_thread::yield();
+            if (dyncom_mode) {
+                // Brief pause so the libretro main thread can pump GL/audio
+                // when the interpreter is waiting on kernel HLE/SVC work.
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            } else {
+                std::this_thread::yield();
+            }
         }
 
         if (st.symsys->should_exit()) {
@@ -245,51 +266,24 @@ void os_thread_main() {
 } // namespace
 
 void notify_os_display_pass_complete() {
-    {
-        std::lock_guard<std::mutex> lock(g_display_pass_mutex);
-        g_display_pass_ready = true;
-    }
-    g_display_pass_cv.notify_one();
+    // Deprecated; the synchronous redraw handshake has been removed (see
+    // top-of-file comment). Kept as an exported symbol to avoid breaking
+    // any caller still linking against an older header.
 }
 
 std::size_t wait_for_os_display_pass() {
-    auto &st = state();
-    const auto deadline =
-        std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    std::size_t wait_pumped = 0;
-
-    // OS redraw uses send_sync_command (create_bitmap, etc.). The main thread
-    // must pump GLES while waiting or the OS thread never finishes redraw.
-    g_display_pass_requested.store(true, std::memory_order_release);
-    for (;;) {
-        wait_pumped += pump_all_pending_graphics(st);
-
-        {
-            std::unique_lock<std::mutex> lock(g_display_pass_mutex);
-            if (g_display_pass_ready) {
-                g_display_pass_ready = false;
-                return wait_pumped;
-            }
-
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return wait_pumped;
-            }
-
-            g_display_pass_cv.wait_for(lock, std::chrono::milliseconds(2), []() {
-                return g_display_pass_ready;
-            });
-
-            if (g_display_pass_ready) {
-                g_display_pass_ready = false;
-                return wait_pumped;
-            }
-        }
-    }
+    // Deprecated. Returns 0 lists pumped because there is no longer a
+    // wait phase — `render_frame()` pumps the GL queue once per
+    // libretro frame and trusts Symbian's animation_scheduler to keep
+    // it filled. Old call sites that still go through this function
+    // simply skip the busy wait.
+    return 0;
 }
 
 void tick_symbian_on_main_thread() {
-    // Deprecated: running symsys->loop() on the libretro main thread blocks RetroArch
-    // (one loop() quantum can run millions of ARM insns). CPU runs on the OS thread.
+    // Deprecated: running symsys->loop() on the libretro main thread
+    // would block RetroArch (one quantum can run millions of ARM
+    // instructions). CPU emulation lives on the OS thread.
 }
 
 void start_os_thread() {
