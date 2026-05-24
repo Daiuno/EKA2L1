@@ -32,8 +32,7 @@ namespace {
 // audio resample + GL composite within a 60 Hz frame (~16.7 ms).
 constexpr int kDyncomFrameBudgetMs   = 14;
 constexpr int kDynarmicFrameBudgetMs = 8;
-// Service MMF pull cadence during symsys->loop() (~every 2 ms at 60 fps).
-constexpr int kAudioServiceInterval    = 4;
+constexpr int kAudioServiceInterval  = 6;
 
 void run_symbian_loops(core_state &st, const int budget_ms) {
     if (!st.symsys || !st.stage_two_done) {
@@ -45,11 +44,19 @@ void run_symbian_loops(core_state &st, const int budget_ms) {
         std::chrono::steady_clock::now() +
         std::chrono::milliseconds(budget_ms);
 
+    int loop_counter = 0;
+
     do {
         st.symsys->loop();
+        ++loop_counter;
 
         if (st.symsys->should_exit()) {
             break;
+        }
+
+        if (st.audio_driver &&
+            (loop_counter % kAudioServiceInterval) == 0) {
+            st.audio_driver->service_carry();
         }
 
         if (!dyncom_mode) {
@@ -61,6 +68,10 @@ void run_symbian_loops(core_state &st, const int budget_ms) {
             break;
         }
     } while (std::chrono::steady_clock::now() < deadline);
+
+    if (!dyncom_mode && st.audio_driver) {
+        st.audio_driver->service_carry();
+    }
 }
 
 } // namespace

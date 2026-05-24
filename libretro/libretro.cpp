@@ -304,10 +304,8 @@ RETRO_API void retro_init(void) {
     update_options_from_frontend();
     set_input_descriptors();
 
-    // Symbian audio is pull-based with a jitter buffer; extra frontend latency
-    // absorbs dyncom production variance without audible gaps.
     if (env_cb) {
-        unsigned min_latency_ms = 128;
+        unsigned min_latency_ms = 64;
         env_cb(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &min_latency_ms);
     }
 }
@@ -418,7 +416,7 @@ RETRO_API void retro_run(void) {
 
     if (st.stage_two_done && st.audio_driver) {
         EKA2L1_LR_TRACE("retro_run #%llu: audio pump", static_cast<unsigned long long>(frame));
-        st.audio_driver->pump();
+        st.audio_driver->pump(st.symsys.get());
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));

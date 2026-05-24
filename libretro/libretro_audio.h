@@ -7,6 +7,10 @@
 #include <cstdint>
 #include <memory>
 
+namespace eka2l1 {
+class system;
+}
+
 namespace eka2l1::libretro {
 
 class libretro_audio_driver final : public eka2l1::drivers::audio_driver {
@@ -26,7 +30,12 @@ public:
 
     std::uint32_t native_sample_rate() override { return 44100; }
 
-    void pump();
+    // Lightweight MMF pull — safe between symsys->loop() ticks (no submit).
+    void service_carry();
+
+    // Wall-clock playback: resample producer PCM into an internal float queue,
+    // then submit 44.1 kHz audio based on real elapsed time (not video fps).
+    void pump(eka2l1::system *symsys = nullptr);
 };
 
 } // namespace eka2l1::libretro
