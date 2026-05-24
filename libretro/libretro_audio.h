@@ -33,9 +33,13 @@ public:
     // Lightweight MMF pull — safe between symsys->loop() ticks (no submit).
     void service_carry();
 
+    // More streams → more frequent service_carry during symsys loops (3–6).
+    unsigned service_interval_hint();
+
     // Wall-clock playback: resample producer PCM into an internal float queue,
     // then submit 44.1 kHz audio based on real elapsed time (not video fps).
-    void pump(eka2l1::system *symsys = nullptr);
+    // Does not call symsys->loop() — emulation already ran in retro_run.
+    void pump();
 };
 
 } // namespace eka2l1::libretro

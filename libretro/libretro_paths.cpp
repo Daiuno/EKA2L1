@@ -235,7 +235,10 @@ void bootstrap_storage(const std::string &emu_root, const std::string &data_dir)
         if (!dir_exists(src)) {
             continue;
         }
-        if (!dir_is_empty(dst)) {
+        // Bundled compat scripts must track the core; stale runtime copies
+        // (e.g. old common.lua without libretro FFI fixes) break scripting.
+        const bool always_refresh = (std::strcmp(pair.src, "scripts") == 0);
+        if (!always_refresh && !dir_is_empty(dst)) {
             continue;
         }
         copy_tree(src, dst);

@@ -19,8 +19,10 @@
 
 #include <common/buffer.h>
 #include <common/chunkyseri.h>
+#include <common/log.h>
 #include <dispatch/dispatcher.h>
 #include <drivers/audio/audio.h>
+#include <drivers/audio/libretro_stream_tag.h>
 
 #include <services/audio/keysound/keysound.h>
 #include <services/audio/keysound/ops.h>
@@ -42,10 +44,15 @@ namespace eka2l1 {
         drivers::audio_driver *aud_driver = svr->get_system()->get_audio_driver();
 
         if (aud_driver) {
+            drivers::detail::tag_next_output_stream("keysound");
             aud_out_ = aud_driver->new_output_stream(aud_driver->native_sample_rate(), 2,
                 [this](std::int16_t *dest, std::size_t frames) {
                     return play_sounds(dest, frames);
                 });
+            LOG_WARN(DRIVER_AUD,
+                "[keysound] create lr={} {}Hz 2ch",
+                aud_out_ ? static_cast<const void *>(aud_out_.get()) : nullptr,
+                aud_driver->native_sample_rate());
         }
 
         state_.target_freq_ = aud_driver->native_sample_rate();

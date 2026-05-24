@@ -7,6 +7,13 @@ local ffi = require("ffi")
 
 pcall(ffi.load, 'native-lib', true)
 
+-- iOS/macOS libretro: the core dylib is not visible to dlsym(RTLD_DEFAULT).
+-- libretro_scripting_ffi.cpp publishes EKA2L1_FFI_LIBRARY before scripts run.
+local lr_lib = os.getenv("EKA2L1_FFI_LIBRARY")
+if lr_lib and lr_lib ~= "" then
+    pcall(ffi.load, lr_lib, true)
+end
+
 ffi.cdef([[
     void eka2l1_log(const char *line);
     int eka2l1_get_current_symbian_version();

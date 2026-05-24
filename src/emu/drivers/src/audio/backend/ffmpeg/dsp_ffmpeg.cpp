@@ -23,6 +23,9 @@
 #include <common/algorithm.h>
 #include <common/log.h>
 
+#include <algorithm>
+#include <cstdlib>
+
 extern "C" {
 #include <libswresample/swresample.h>
 }
@@ -103,6 +106,13 @@ namespace eka2l1::drivers {
             }
 
             format_ = fmt;
+            LOG_WARN(DRIVER_AUD,
+                "[dsp-bgm] stream={} set_format PCM fmt='{}{}{}{}' "
+                "0x{:08X} {}Hz {}ch",
+                static_cast<const void *>(this),
+                four_cc_char(fmt, 0), four_cc_char(fmt, 1),
+                four_cc_char(fmt, 2), four_cc_char(fmt, 3),
+                fmt, freq_, channels_);
             return true;
         }
 
@@ -175,6 +185,15 @@ namespace eka2l1::drivers {
         format_ = fmt;
         state_ = STATE_NONE;
 
+        LOG_WARN(DRIVER_AUD,
+            "[dsp-bgm] stream={} set_format compressed fmt='{}{}{}{}' "
+            "0x{:08X} {}Hz {}ch codec={}",
+            static_cast<const void *>(this),
+            four_cc_char(fmt, 0), four_cc_char(fmt, 1),
+            four_cc_char(fmt, 2), four_cc_char(fmt, 3),
+            fmt, freq_, channels_,
+            decoder ? decoder->name : "null");
+
         return true;
     }
 
@@ -182,20 +201,67 @@ namespace eka2l1::drivers {
         const std::lock_guard<std::mutex> guard(decode_lock_);
 
         const bool all_zero = std::all_of(original, original + original_size, [](std::uint8_t i) { return i==0; });
+        ++diag_writes_;
         if (all_zero) {
+            ++diag_zero_writes_;
             // Queue buffer
             buffer_.push(reinterpret_cast<const std::uint16_t*>(original), (original_size + 1) / 2);
-            return;
+        } else {
+            ++diag_data_writes_;
+            queued_data_.resize(queued_data_.size() + original_size);
+            std::memcpy(queued_data_.data() + queued_data_.size() - original_size, original, original_size);
+
+            if (!diag_logged_first_data_write_) {
+                diag_logged_first_data_write_ = true;
+                std::uint8_t head_sum = 0;
+                const std::size_t head_n = std::min<std::size_t>(original_size, 16U);
+                for (std::size_t i = 0; i < head_n; ++i) {
+                    head_sum += original[i];
+                }
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] stream={} FIRST non-zero write bytes={} "
+                    "head_sum={} queued_total={} fmt='{}{}{}{}' {}Hz {}ch",
+                    static_cast<const void *>(this), original_size, head_sum,
+                    queued_data_.size(),
+                    four_cc_char(format_, 0), four_cc_char(format_, 1),
+                    four_cc_char(format_, 2), four_cc_char(format_, 3),
+                    freq_, channels_);
+            }
         }
 
-        queued_data_.resize(queued_data_.size() + original_size);
-        std::memcpy(queued_data_.data() + queued_data_.size() - original_size, original, original_size);
+        const bool log_now =
+            (diag_writes_ <= 5U) ||
+            (!all_zero && diag_writes_ <= 20U) ||
+            ((diag_writes_ % 128U) == 0U);
+        if (log_now) {
+            LOG_WARN(DRIVER_AUD,
+                "[dsp-bgm] queue_decode stream={} bytes={} all_zero={} "
+                "queued={} pcm_buf={} fmt='{}{}{}{}' state={} "
+                "stats(w={} zero_w={} data_w={} dec_ok={} dec_fail={})",
+                static_cast<const void *>(this), original_size, all_zero ? 1 : 0,
+                queued_data_.size(), buffer_.size(),
+                four_cc_char(format_, 0), four_cc_char(format_, 1),
+                four_cc_char(format_, 2), four_cc_char(format_, 3),
+                static_cast<unsigned>(state_),
+                diag_writes_, diag_zero_writes_, diag_data_writes_,
+                diag_decode_ok_, diag_decode_fail_);
+        }
     }
 
     bool dsp_output_stream_ffmpeg::decode_data(std::vector<std::uint8_t> &dest) {
         dest.clear();
 
         if (queued_data_.empty()) {
+            if ((diag_decode_fail_ % 200U) == 0U) {
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] decode skip stream={} reason=empty_queue "
+                    "state={} fmt='{}{}{}{}'",
+                    static_cast<const void *>(this),
+                    static_cast<unsigned>(state_),
+                    four_cc_char(format_, 0), four_cc_char(format_, 1),
+                    four_cc_char(format_, 2), four_cc_char(format_, 3));
+            }
+            ++diag_decode_fail_;
             // Nothing more to resolve
             return false;
         }
@@ -231,7 +297,14 @@ namespace eka2l1::drivers {
             }
 
             if (avformat_open_input(&av_format_, sample_filename, format_target, nullptr) < 0) {
-                LOG_ERROR(DRIVER_AUD, "This attempt fail to open FFMPEG DSP input, retry later");
+                ++diag_decode_fail_;
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] decode FAIL stream={} reason=avformat_open_input "
+                    "queued={} fmt='{}{}{}{}' fails={}",
+                    static_cast<const void *>(this), queued_data_.size(),
+                    four_cc_char(format_, 0), four_cc_char(format_, 1),
+                    four_cc_char(format_, 2), four_cc_char(format_, 3),
+                    diag_decode_fail_);
                 avformat_free_context(av_format_);
 
                 av_format_ = nullptr;
@@ -244,7 +317,12 @@ namespace eka2l1::drivers {
 
         if (state_ == STATE_FORMAT_OPENED) {
             if (avformat_find_stream_info(av_format_, nullptr) < 0) {
-                LOG_ERROR(DRIVER_AUD, "This attempt fail to find FFMPEG DSP input info, retry later");
+                ++diag_decode_fail_;
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] decode FAIL stream={} reason=find_stream_info "
+                    "queued={} fails={}",
+                    static_cast<const void *>(this), queued_data_.size(),
+                    diag_decode_fail_);
                 return false;
             }
 
@@ -252,12 +330,21 @@ namespace eka2l1::drivers {
         }
 
         if (state_ != STATE_FRAME_READING) {
+            ++diag_decode_fail_;
             return false;
         }
 
         AVPacket *packet = av_packet_alloc();
         if (av_read_frame(av_format_, packet) < 0) {
             av_packet_free(&packet);
+            ++diag_decode_fail_;
+            if ((diag_decode_fail_ <= 10U) || (diag_decode_fail_ % 50U) == 0U) {
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] decode FAIL stream={} reason=av_read_frame "
+                    "queued={} fails={}",
+                    static_cast<const void *>(this), queued_data_.size(),
+                    diag_decode_fail_);
+            }
             return false;
         }
         
@@ -269,6 +356,14 @@ namespace eka2l1::drivers {
 
             if (avcodec_receive_frame(codec_, frame) < 0) {
                 av_frame_free(&frame);
+                ++diag_decode_fail_;
+                if ((diag_decode_fail_ <= 10U) || (diag_decode_fail_ % 50U) == 0U) {
+                    LOG_WARN(DRIVER_AUD,
+                        "[dsp-bgm] decode FAIL stream={} reason=receive_frame "
+                        "queued={} fails={}",
+                        static_cast<const void *>(this), queued_data_.size(),
+                        diag_decode_fail_);
+                }
                 return false;
             }
 
@@ -303,6 +398,39 @@ namespace eka2l1::drivers {
             }
 
             av_frame_free(&frame);
+        } else {
+            ++diag_decode_fail_;
+            if ((diag_decode_fail_ <= 10U) || (diag_decode_fail_ % 50U) == 0U) {
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-bgm] decode FAIL stream={} reason=send_packet err={} "
+                    "queued={} fails={}",
+                    static_cast<const void *>(this), err, queued_data_.size(),
+                    diag_decode_fail_);
+            }
+            return false;
+        }
+
+        if (dest.empty()) {
+            ++diag_decode_fail_;
+            return false;
+        }
+
+        ++diag_decode_ok_;
+        if ((diag_decode_ok_ <= 5U) || (diag_decode_ok_ % 50U) == 0U) {
+            std::int16_t peak = 0;
+            const std::size_t nsamp = dest.size() / sizeof(std::int16_t);
+            const auto *pcm = reinterpret_cast<const std::int16_t *>(dest.data());
+            for (std::size_t i = 0; i < nsamp; ++i) {
+                const int v = std::abs(static_cast<int>(pcm[i]));
+                if (v > peak) {
+                    peak = static_cast<std::int16_t>(v);
+                }
+            }
+            LOG_WARN(DRIVER_AUD,
+                "[dsp-bgm] decode OK stream={} pcm_bytes={} samples={} "
+                "peak={} queued_left={} ok={}",
+                static_cast<const void *>(this), dest.size(), nsamp, peak,
+                queued_data_.size(), diag_decode_ok_);
         }
 
         return true;

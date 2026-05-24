@@ -34,6 +34,7 @@
 
 #include <drivers/audio/backend/tinysoundfont/player_tsf.h>
 #include <drivers/audio/audio.h>
+#include <drivers/audio/libretro_stream_tag.h>
 
 #include <common/buffer.h>
 #include <common/log.h>
@@ -59,9 +60,14 @@ namespace eka2l1::drivers {
         , silence_intervals_us_(0)
         , current_msecs_(0)
         , bank_change_callback_(0) {
+        detail::tag_next_output_stream("player_tsf.ctor");
         output_ = driver->new_output_stream(TSF_SAMPLE_RATE, TSF_CHANNEL_COUNT, [&](std::int16_t *data, const std::size_t fc) {
             return this->data_callback(data, fc);
         });
+        LOG_WARN(DRIVER_AUD,
+            "[player-tsf] create lr={} {}Hz {}ch",
+            output_ ? static_cast<const void *>(output_.get()) : nullptr,
+            TSF_SAMPLE_RATE, TSF_CHANNEL_COUNT);
 
         std::string bank_path = "resources/defaultbank.sf2";
         std::optional<std::string> bank_path_stored = driver->get_bank_path(drivers::MIDI_BANK_TYPE_SF2);
@@ -71,6 +77,9 @@ namespace eka2l1::drivers {
         }
 
         synth_ = load_bank_from_file(bank_path);
+        if (!synth_) {
+            LOG_WARN(DRIVER_AUD, "[player-tsf] SF2 bank load FAILED path={}", bank_path);
+        }
 
         tsf_channel_set_bank_preset(synth_, 9, 128, 0);
         tsf_set_output(synth_, (TSF_CHANNEL_COUNT == 1) ? TSF_MONO : TSF_STEREO_INTERLEAVED, TSF_SAMPLE_RATE, 0.0f);
@@ -227,6 +236,8 @@ namespace eka2l1::drivers {
         }
 
         if (!begin_msg_) {
+            LOG_WARN(DRIVER_AUD, "[player-tsf] play FAILED no MIDI loaded lr={}",
+                output_ ? static_cast<const void *>(output_.get()) : nullptr);
             return false;
         }
 
@@ -237,8 +248,13 @@ namespace eka2l1::drivers {
         std::lock_guard<std::mutex> guard(msg_lock_);
         playing_message_ = begin_msg_;
         current_msecs_ = 0.0;
+        buffer_queue_.reset();
 
         output_->start();
+        LOG_WARN(DRIVER_AUD,
+            "[player-tsf] play OK lr={} synth={} repeat_left={}",
+            static_cast<const void *>(output_.get()),
+            static_cast<const void *>(synth_), repeat_left_);
         return true;
     }
 

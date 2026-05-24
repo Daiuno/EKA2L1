@@ -46,6 +46,12 @@ namespace eka2l1::drivers {
         bool virtual_stop;
         bool more_requested;
 
+        std::uint64_t diag_pull_calls_ = 0;
+        std::uint64_t diag_pull_zero_pad_frames_ = 0;
+        std::uint64_t diag_more_buffer_calls_ = 0;
+        std::uint64_t diag_write_calls_ = 0;
+        std::uint64_t diag_write_zero_calls_ = 0;
+
     protected:
         virtual bool internal_decode_running_out();
 

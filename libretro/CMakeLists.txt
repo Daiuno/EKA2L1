@@ -25,6 +25,7 @@ set(LIBRETRO_CORE_SOURCES
     libretro_engine.cpp
     libretro_host.cpp
     libretro_screen.cpp
+    libretro_scripting_ffi.cpp
 )
 
 set(LIBRETRO_CORE_HEADERS

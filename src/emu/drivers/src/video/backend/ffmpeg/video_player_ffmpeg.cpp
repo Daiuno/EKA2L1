@@ -19,6 +19,7 @@
 
 #include <drivers/video/backend/ffmpeg/video_player_ffmpeg.h>
 #include <drivers/audio/audio.h>
+#include <drivers/audio/libretro_stream_tag.h>
 
 #include <common/algorithm.h>
 #include <common/log.h>
@@ -151,10 +152,16 @@ namespace eka2l1::drivers {
                     }
 
                     // Create new audio stream. Don't play yet
+                    detail::tag_next_output_stream("video_player_ffmpeg.prepare_codecs");
                     stream_ = aud_driver_->new_output_stream(audio_stream->codecpar->sample_rate,
                         audio_stream->codecpar->channels, [this](std::int16_t *output, std::size_t frames) {
                             return this->video_audio_callback(output, frames);
                         });
+                    LOG_WARN(DRIVER_AUD,
+                        "[video-audio] create lr={} {}Hz {}ch",
+                        stream_ ? static_cast<const void *>(stream_.get()) : nullptr,
+                        audio_stream->codecpar->sample_rate,
+                        audio_stream->codecpar->channels);
 
                     if (!stream_) {
                         LOG_ERROR(DRIVER_VID, "Error while create audio output stream!");

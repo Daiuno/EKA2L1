@@ -4,6 +4,7 @@
 #include "libretro_audio.h"
 #include "libretro_emu_window.h"
 #include "libretro_input.h"
+#include "libretro_internal.h"
 #include "libretro_options.h"
 #include "libretro_paths.h"
 #include "libretro_screen.h"
@@ -99,6 +100,14 @@ void set_luajit_runtime_mode(const bool enable_jit) {
 #endif
 }
 
+void forward_core_log_to_frontend(const int level, const char *msg) {
+    if (log_cb) {
+        log_cb(static_cast<retro_log_level>(level), "%s", msg);
+    } else {
+        std::fputs(msg, stderr);
+    }
+}
+
 } // namespace
 
 eka2l1::config::state &extension_config_storage() {
@@ -107,6 +116,10 @@ eka2l1::config::state &extension_config_storage() {
 
 bool engine_stage_one(core_state &st) {
     eka2l1::log::setup_log(nullptr);
+    eka2l1::log::attach_libretro_log_sink(forward_core_log_to_frontend,
+                                          st.system_dir.empty()
+                                              ? nullptr
+                                              : st.system_dir.c_str());
 
     const std::string data_root = resolve_storage_dir(st.system_dir, st.save_dir);
     const std::string emu_root = resolve_emulator_root(data_root);
@@ -125,6 +138,11 @@ bool engine_stage_one(core_state &st) {
     EKA2L1_LR_LOG(RETRO_LOG_INFO,
         "[eka2l1-lr] paths: emu_root=%s data=%s\n",
         emu_root.c_str(), data_root.c_str());
+    if (!st.system_dir.empty()) {
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] core log file: %s/EKA2L1.log (spdlog + libretro log)\n",
+            st.system_dir.c_str());
+    }
     bool jit_capable = false;
     const bool can_query_jit = env_cb &&
         env_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &jit_capable);
@@ -138,6 +156,10 @@ bool engine_stage_one(core_state &st) {
     st.config = &cfg;
     set_luajit_runtime_mode(use_jit_backend);
     apply_options_to_runtime(st);
+
+#if defined(ENABLE_SCRIPTING)
+    prepare_scripting_ffi();
+#endif
 
     st.app_settings = std::make_unique<eka2l1::config::app_settings>(&cfg);
 

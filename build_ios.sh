@@ -113,6 +113,25 @@ if [ ! -f "$DYLIB" ]; then
     exit 1
 fi
 
+# Mach-O exported_symbols_list entries must use the linker symbol name
+# (_eka2l1_* for extern "C" FFI). Without this, LuaJIT dlsym fails at runtime.
+if [ "$SCRIPTING_CMAKE" = "ON" ]; then
+    echo "[3.6/6] Verifying Lua FFI symbol exports..."
+    MISSING_EXPORTS=0
+    for sym in _eka2l1_log _eka2l1_get_current_symbian_version; do
+        if ! nm -gU "$DYLIB" 2>/dev/null | awk '{print $3}' | grep -qx "$sym"; then
+            echo "ERROR: required Lua FFI symbol not exported: $sym" >&2
+            MISSING_EXPORTS=1
+        fi
+    done
+    if [ "$MISSING_EXPORTS" -ne 0 ]; then
+        echo "Hint: libretro/libretro.osx.def must list C FFI symbols with a leading underscore." >&2
+        echo "      Re-link after editing the export list, then re-run this script." >&2
+        exit 1
+    fi
+    echo "      OK: _eka2l1_log and _eka2l1_get_current_symbian_version are exported"
+fi
+
 # -----------------------------------------------------------------------------
 # Step 5 — Assemble the .framework bundle (iOS flat layout).
 # -----------------------------------------------------------------------------
@@ -167,14 +186,17 @@ fi
 # game-specific compat fixes. Compat scripts require('eka2l1.*') modules.
 if [ "$SCRIPTING_CMAKE" = "ON" ]; then
     EKA2L1_LUA_SRC="src/emu/scripting/lua/eka2l1"
-    EKA2L1_LUA_STAGED="$BUILD_DIR/bin/scripts/eka2l1"
-    if [ -d "$EKA2L1_LUA_STAGED" ] && [ -n "$(ls -A "$EKA2L1_LUA_STAGED" 2>/dev/null)" ]; then
-        rm -rf "$FRAMEWORK_DIR/scripts"
-        cp -R "$BUILD_DIR/bin/scripts" "$FRAMEWORK_DIR/scripts"
-    elif [ -d "$EKA2L1_LUA_SRC" ]; then
-        rm -rf "$FRAMEWORK_DIR/scripts"
-        mkdir -p "$FRAMEWORK_DIR/scripts"
-        cp -R "$EKA2L1_LUA_SRC" "$FRAMEWORK_DIR/scripts/eka2l1"
+    rm -rf "$FRAMEWORK_DIR/scripts"
+    mkdir -p "$FRAMEWORK_DIR/scripts"
+    if [ -d "$BUILD_DIR/bin/scripts" ] && [ -n "$(ls -A "$BUILD_DIR/bin/scripts" 2>/dev/null)" ]; then
+        cp -R "$BUILD_DIR/bin/scripts/." "$FRAMEWORK_DIR/scripts/"
+    fi
+    # Always refresh the eka2l1 stdlib from source; staged copies can lag behind
+    # libretro FFI changes in common.lua. Remove first — cp -R into an existing
+    # scripts/eka2l1/ would nest scripts/eka2l1/eka2l1/ on macOS.
+    if [ -d "$EKA2L1_LUA_SRC" ]; then
+        rm -rf "$FRAMEWORK_DIR/scripts/eka2l1"
+        cp -R "$EKA2L1_LUA_SRC" "$FRAMEWORK_DIR/scripts/"
     fi
 fi
 if [ -d "src/scripts" ] && [ -n "$(ls -A "src/scripts" 2>/dev/null)" ]; then
@@ -292,11 +314,16 @@ file   "$FRAMEWORK_DIR/$TARGET_BINARY"
 echo ""
 echo "Exported retro_* symbols:"
 nm -gU "$FRAMEWORK_DIR/$TARGET_BINARY" 2>/dev/null | grep -E " _retro_" | head -40
+if [ "$SCRIPTING_CMAKE" = "ON" ]; then
+    echo ""
+    echo "Exported Lua FFI symbols:"
+    nm -gU "$FRAMEWORK_DIR/$TARGET_BINARY" 2>/dev/null | grep -E " _eka2l1_(log|get_current_symbian_version)$"
+fi
 echo ""
 echo "Signature:"
 codesign -dv "$FRAMEWORK_DIR/$TARGET_BINARY" 2>&1 | head -5
 echo ""
 echo "Next steps:"
-echo "  1. Copy $FRAMEWORK_NAME into your RetroArch-iOS frameworks/ dir"
+echo "  1. Copy $FRAMEWORK_NAME into your RetroArch-iOS or ManicEmu Cores/ dir"
 echo "  2. Copy $INFO_NAME into your RetroArch info/ dir (modules/info on iOS)"
 echo "  3. In RetroArch iOS, pick 'Load Core' -> 'EKA2L1'"

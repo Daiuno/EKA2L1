@@ -56,6 +56,8 @@ namespace eka2l1::drivers {
 
         bool use_push_new_data_;
 
+        std::uint64_t diag_supply_calls_ = 0;
+
         virtual bool is_ready_to_play() = 0;
 
         std::vector<player_metadata> metadatas_;

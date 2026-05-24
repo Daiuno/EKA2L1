@@ -22,6 +22,7 @@
 #include <vfs/vfs.h>
 
 #include <drivers/audio/audio.h>
+#include <drivers/audio/dsp.h>
 #include <system/epoc.h>
 
 #include <kernel/kernel.h>
@@ -36,6 +37,7 @@
 
 #include <utils/des.h>
 
+#include <algorithm>
 #include <thread>
 #include <chrono>
 
@@ -634,6 +636,21 @@ namespace eka2l1::dispatch {
             return epoc::error_not_supported;
         }
 
+        if (freq >= 22050U) {
+            LOG_WARN(HLE_AUD,
+                "[mmf-dsp] set_properties handle={} ll={} {}Hz {}ch",
+                handle.ptr_address(),
+                static_cast<const void *>(stream->ll_stream_.get()),
+                freq, channels);
+#if defined(EKA2L1_LIBRETRO)
+            LOG_WARN(DRIVER_AUD,
+                "[mmf-dsp] set_properties handle={} ll={} {}Hz {}ch",
+                handle.ptr_address(),
+                static_cast<const void *>(stream->ll_stream_.get()),
+                freq, channels);
+#endif
+        }
+
         return epoc::error_none;
     }
 
@@ -648,6 +665,16 @@ namespace eka2l1::dispatch {
 
         if (!stream->ll_stream_->start()) {
             return epoc::error_general;
+        }
+
+        {
+            const drivers::four_cc fmt = stream->ll_stream_->format();
+            LOG_WARN(HLE_AUD,
+                "[mmf-dsp] start handle={} ll={} fmt='{}{}{}{}' playing=1",
+                handle.ptr_address(),
+                static_cast<const void *>(stream->ll_stream_.get()),
+                drivers::four_cc_char(fmt, 0), drivers::four_cc_char(fmt, 1),
+                drivers::four_cc_char(fmt, 2), drivers::four_cc_char(fmt, 3));
         }
 
         manager.audio_renderer_semaphore()->acquire(stream);
@@ -690,6 +717,26 @@ namespace eka2l1::dispatch {
 
         if (!out_stream.write(data, data_size)) {
             return epoc::error_not_ready;
+        }
+
+        {
+            const drivers::four_cc fmt = out_stream.format();
+            static std::uint64_t write_serial = 0;
+            const std::uint64_t n = ++write_serial;
+            const bool all_zero =
+                (data_size > 0) &&
+                std::all_of(data, data + data_size,
+                    [](const std::uint8_t b) { return b == 0; });
+            if ((n <= 5U) || (!all_zero && n <= 20U) || ((n % 128U) == 0U)) {
+                LOG_WARN(HLE_AUD,
+                    "[mmf-dsp] write handle={} ll={} fmt='{}{}{}{}' "
+                    "bytes={} all_zero={}",
+                    handle.ptr_address(),
+                    static_cast<const void *>(stream->ll_stream_.get()),
+                    drivers::four_cc_char(fmt, 0), drivers::four_cc_char(fmt, 1),
+                    drivers::four_cc_char(fmt, 2), drivers::four_cc_char(fmt, 3),
+                    data_size, all_zero ? 1 : 0);
+            }
         }
 
         return epoc::error_none;
@@ -827,6 +874,16 @@ namespace eka2l1::dispatch {
         if (!stream->ll_stream_->format(four_cc)) {
             return epoc::error_not_supported;
         }
+
+        LOG_WARN(HLE_AUD,
+            "[mmf-dsp] set_format handle={} ll={} fmt='{}{}{}{}' 0x{:08X}",
+            handle.ptr_address(),
+            static_cast<const void *>(stream->ll_stream_.get()),
+            drivers::four_cc_char(static_cast<drivers::four_cc>(four_cc), 0),
+            drivers::four_cc_char(static_cast<drivers::four_cc>(four_cc), 1),
+            drivers::four_cc_char(static_cast<drivers::four_cc>(four_cc), 2),
+            drivers::four_cc_char(static_cast<drivers::four_cc>(four_cc), 3),
+            static_cast<std::uint32_t>(four_cc));
 
         return epoc::error_none;
     }

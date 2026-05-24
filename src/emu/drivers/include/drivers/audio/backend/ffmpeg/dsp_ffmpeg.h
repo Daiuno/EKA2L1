@@ -47,6 +47,14 @@ namespace eka2l1::drivers {
             STATE_FRAME_READING
         } state_;
 
+        // Throttled BGM / compressed-stream diagnostics
+        std::uint64_t diag_writes_ = 0;
+        std::uint64_t diag_zero_writes_ = 0;
+        std::uint64_t diag_data_writes_ = 0;
+        std::uint64_t diag_decode_ok_ = 0;
+        std::uint64_t diag_decode_fail_ = 0;
+        bool          diag_logged_first_data_write_ = false;
+
     protected:
         bool internal_decode_running_out() override;
 

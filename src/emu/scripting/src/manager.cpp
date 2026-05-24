@@ -35,8 +35,31 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 
 namespace eka2l1::manager {
+    static void bind_luajit_host_library(lua_State *state) {
+        // libretro_scripting_ffi.cpp sets EKA2L1_FFI_LIBRARY and dlopen(RTLD_GLOBAL).
+        // Load into each Lua VM before scripts touch ffi.C (iOS RTLD_LOCAL cores).
+        const char *libpath = std::getenv("EKA2L1_FFI_LIBRARY");
+        if (!libpath || !libpath[0]) {
+            return;
+        }
+
+        char script[1024];
+        std::snprintf(script, sizeof(script),
+            "local ffi = require('ffi')\n"
+            "local ok, err = pcall(function() ffi.load([=[%s]=], true) end)\n"
+            "if not ok then error('ffi.load: '..tostring(err)) end\n",
+            libpath);
+
+        if (luaL_dostring(state, script) != LUA_OK) {
+            LOG_WARN(SCRIPTING, "Lua FFI load bind failed: {}",
+                lua_tostring(state, -1));
+            lua_pop(state, 1);
+        }
+    }
+
     static void script_file_changed_callback(void *data, common::directory_changes &changes) {
         scripts *manager = reinterpret_cast<scripts*>(data);
         for (std::size_t i = 0; i < changes.size(); i++) {
@@ -246,6 +269,7 @@ namespace eka2l1::manager {
                 luaL_dostring(new_state, enable_luajit_jit
                     ? "local ok,j=pcall(require,'jit'); if ok and j and j.on then j.on(true, true) end"
                     : "local ok,j=pcall(require,'jit'); if ok and j and j.off then j.off(true, true) end");
+                bind_luajit_host_library(new_state);
                 luaL_dostring(new_state, "package.path = package.path .. ';scripts/?.lua'");
 
                 common::ro_std_file_stream script_stream(name_full, true);

@@ -19,6 +19,10 @@
 
 #include <common/log.h>
 #include <drivers/audio/backend/dsp_shared.h>
+#include <drivers/audio/libretro_stream_tag.h>
+
+#include <algorithm>
+#include <cstdlib>
 
 namespace eka2l1::drivers {
     dsp_output_stream_shared::dsp_output_stream_shared(drivers::audio_driver *aud)
@@ -55,6 +59,7 @@ namespace eka2l1::drivers {
         channels_ = channels;
         freq_ = freq;
 
+        detail::tag_next_output_stream("dsp.set_properties");
         stream_ = aud_->new_output_stream(freq, channels, [this](std::int16_t *buffer, const std::size_t nb_frames) {
             return data_callback(buffer, nb_frames);
         });
@@ -64,6 +69,15 @@ namespace eka2l1::drivers {
 
         if (!was_already_stopped) {
             stream_->start();
+        }
+
+        if (stream_ && freq >= 8000U) {
+            LOG_WARN(DRIVER_AUD,
+                "[dsp-bgm] set_properties dsp={} {}Hz {}ch lr_out={} fmt='{}{}{}{}'",
+                static_cast<const void *>(this), freq_, channels_,
+                static_cast<const void *>(stream_.get()),
+                four_cc_char(format_, 0), four_cc_char(format_, 1),
+                four_cc_char(format_, 2), four_cc_char(format_, 3));
         }
 
         return true;
@@ -86,6 +100,7 @@ namespace eka2l1::drivers {
 
             // Create default stream. This follows default MMFDevSound default setting closely
             // Even though this is a generic stream... ;)
+            detail::tag_next_output_stream("dsp.start_default");
             stream_ = aud_->new_output_stream(8000, 1, [this](std::int16_t *buffer, const std::size_t nb_frames) {
                 return data_callback(buffer, nb_frames);
             });
@@ -123,6 +138,35 @@ namespace eka2l1::drivers {
     }
 
     bool dsp_output_stream_shared::write(const std::uint8_t *data, const std::uint32_t data_size) {
+        const bool is_bgm_candidate =
+            (freq_ >= 22050U) || (format_ != PCM16_FOUR_CC_CODE);
+        const bool all_zero =
+            (data_size > 0) &&
+            std::all_of(data, data + data_size,
+                [](const std::uint8_t b) { return b == 0; });
+
+        if (is_bgm_candidate) {
+            ++diag_write_calls_;
+            if (all_zero) {
+                ++diag_write_zero_calls_;
+            }
+            const bool log_now =
+                (diag_write_calls_ <= 5U) ||
+                (!all_zero && diag_write_calls_ <= 20U) ||
+                ((diag_write_calls_ % 128U) == 0U);
+            if (log_now) {
+                LOG_WARN(DRIVER_AUD,
+                    "[dsp-write] stream={} {}Hz {}ch fmt='{}{}{}{}' "
+                    "bytes={} all_zero={} playing={} pcm_samples={} "
+                    "stats(writes={} zero_writes={})",
+                    static_cast<const void *>(this), freq_, channels_,
+                    four_cc_char(format_, 0), four_cc_char(format_, 1),
+                    four_cc_char(format_, 2), four_cc_char(format_, 3),
+                    data_size, all_zero ? 1 : 0, virtual_stop ? 0 : 1,
+                    buffer_.size(), diag_write_calls_, diag_write_zero_calls_);
+            }
+        }
+
         // Copy buffer to queue
         if (format_ != PCM16_FOUR_CC_CODE) {
             queue_data_decode(data, data_size);
@@ -174,8 +218,9 @@ namespace eka2l1::drivers {
                 const std::lock_guard<std::mutex> guard(callback_lock_);
                 if (more_buffer_callback_) {
                     more_buffer_callback_(more_buffer_userdata_);
+                    ++diag_more_buffer_calls_;
                 }
-                
+
                 more_requested = true;
             }
         }
@@ -184,10 +229,45 @@ namespace eka2l1::drivers {
         frame_wrote += frame_to_wrote;
 
         if (frame_wrote < frame_count) {
-            std::memset(&buffer[frame_wrote * channels_], 0, (frame_count - frame_wrote) * channels_ * sizeof(std::int16_t));
+            const std::size_t pad_frames = frame_count - frame_wrote;
+            diag_pull_zero_pad_frames_ += pad_frames;
+            std::memset(&buffer[frame_wrote * channels_], 0,
+                pad_frames * channels_ * sizeof(std::int16_t));
         }
 
-        return frame_count;
+        ++diag_pull_calls_;
+        const bool is_bgm_candidate =
+            (freq_ >= 22050U) || (format_ != PCM16_FOUR_CC_CODE);
+        if (is_bgm_candidate &&
+            ((diag_pull_calls_ <= 5U) || (diag_pull_calls_ % 200U) == 0U)) {
+            std::int16_t peak = 0;
+            const std::size_t samples = frame_wrote * channels_;
+            for (std::size_t i = 0; i < samples; ++i) {
+                const int v = std::abs(static_cast<int>(buffer[i]));
+                if (v > peak) {
+                    peak = static_cast<std::int16_t>(v);
+                }
+            }
+            LOG_WARN(DRIVER_AUD,
+                "[dsp-pull] stream={} {}Hz {}ch fmt='{}{}{}{}' "
+                "req_frames={} pcm_frames={} zero_pad={} peak={} "
+                "pcm_buf={} queued_decode={} more_req={} "
+                "stats(pulls={} zero_pad_total={} more_buf={})",
+                static_cast<const void *>(this), freq_, channels_,
+                four_cc_char(format_, 0), four_cc_char(format_, 1),
+                four_cc_char(format_, 2), four_cc_char(format_, 3),
+                frame_count, frame_wrote,
+                (frame_wrote < frame_count)
+                    ? static_cast<unsigned>(frame_count - frame_wrote)
+                    : 0U,
+                peak, buffer_.size(),
+                (format_ != PCM16_FOUR_CC_CODE) ? 1U : 0U,
+                more_requested ? 1U : 0U,
+                diag_pull_calls_, diag_pull_zero_pad_frames_,
+                diag_more_buffer_calls_);
+        }
+
+        return frame_wrote;
     }
 
     std::uint64_t dsp_output_stream_shared::position() {

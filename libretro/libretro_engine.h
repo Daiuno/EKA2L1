@@ -10,6 +10,9 @@ namespace eka2l1::libretro {
 // Stage one: config + system + mount C/D/E + kernel startup.
 bool engine_stage_one(core_state &st);
 
+// Publish LuaJIT FFI symbols before any compat scripts load (iOS libretro).
+void prepare_scripting_ffi();
+
 // Stage two: mount Z:, audio/sensor stubs, package registries (no GL required).
 bool engine_stage_two(core_state &st);
 

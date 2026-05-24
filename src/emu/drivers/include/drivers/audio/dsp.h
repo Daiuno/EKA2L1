@@ -35,6 +35,10 @@ namespace eka2l1::drivers {
         return ((c4 << 24) | (c3 << 16) | (c2 << 8) | c1);
     }
 
+    inline char four_cc_char(const four_cc cc, const unsigned index) {
+        return static_cast<char>((cc >> (index * 8U)) & 0xFFU);
+    }
+
     static constexpr four_cc AMR_FOUR_CC_CODE = make_four_cc(' ', 'A', 'M', 'R');
     static constexpr four_cc MP3_FOUR_CC_CODE = make_four_cc(' ', 'M', 'P', '3');
     static constexpr four_cc PCM16_FOUR_CC_CODE = make_four_cc(' ', 'P', '1', '6');

@@ -19,12 +19,28 @@
 
 #include <drivers/audio/audio.h>
 #include <drivers/audio/backend/player_shared.h>
+#include <drivers/audio/libretro_stream_tag.h>
 
 #include <common/algorithm.h>
 #include <common/cvt.h>
 #include <common/log.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
 namespace eka2l1::drivers {
+    static std::int16_t player_pcm_peak_abs(const std::int16_t *samples, const std::size_t count) {
+        std::int16_t peak = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const int v = std::abs(static_cast<int>(samples[i]));
+            if (v > peak) {
+                peak = static_cast<std::int16_t>(v);
+            }
+        }
+        return peak;
+    }
+
     std::size_t player_shared::data_supply_callback(std::int16_t *data, std::size_t size) {
         // Get the oldest request
         const std::lock_guard<std::mutex> guard(lock_);
@@ -83,6 +99,23 @@ namespace eka2l1::drivers {
             }
         }
 
+        if (frame_copied < size) {
+            std::memset(data + frame_copied * channels_, 0,
+                (size - frame_copied) * channels_ * sizeof(std::int16_t));
+        }
+
+        ++diag_supply_calls_;
+        if ((diag_supply_calls_ <= 5U) || (diag_supply_calls_ % 200U) == 0U) {
+            const std::size_t samples = frame_copied * channels_;
+            LOG_WARN(DRIVER_AUD,
+                "[player-shared] supply lr={} {}Hz {}ch req={} copied={} "
+                "peak={} data_bytes={} ptr={} calls={}",
+                output_stream_ ? static_cast<const void *>(output_stream_.get()) : nullptr,
+                freq_, channels_, size, frame_copied,
+                player_pcm_peak_abs(data, samples), data_.size(), data_pointer_,
+                diag_supply_calls_);
+        }
+
         return frame_copied;
     }
 
@@ -109,6 +142,7 @@ namespace eka2l1::drivers {
         data_.clear();
 
         // New stream to restart everything
+        detail::tag_next_output_stream("player_shared.play");
         output_stream_ = aud_->new_output_stream(freq_, channels_, [this](std::int16_t *u1, std::size_t u2) {
             return data_supply_callback(u1, u2);
         });
@@ -119,6 +153,9 @@ namespace eka2l1::drivers {
         }
 
         output_stream_->set_volume(static_cast<float>(volume_) / 10.0f);
+        LOG_WARN(DRIVER_AUD,
+            "[player-shared] play lr={} {}Hz {}ch fmt={} ready=1",
+            static_cast<const void *>(output_stream_.get()), freq_, channels_, format_);
         return output_stream_->start();
     }
 

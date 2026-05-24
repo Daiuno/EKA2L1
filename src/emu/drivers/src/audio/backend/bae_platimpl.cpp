@@ -18,6 +18,7 @@
  */
 
 #include <BAE_Source/Platform/BAE_API.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -27,6 +28,7 @@
 
 #include <drivers/audio/stream.h>
 #include <drivers/audio/audio.h>
+#include <drivers/audio/libretro_stream_tag.h>
 
 #include <common/container.h>
 #include <common/fileutils.h>
@@ -55,6 +57,60 @@ static eka2l1::drivers::audio_driver *global_baedriver = nullptr;
 static std::vector<std::int16_t> bae_11ms_buffer;
 static eka2l1::common::ring_buffer<std::int16_t, 0x40000> bae_buffer_queue; 
 static float global_originalvolume = -1.0f;
+
+// Throttled [bae-mix] diagnostics
+static std::uint64_t g_bae_mix_calls = 0;
+static std::uint64_t g_bae_mix_zero_peak = 0;
+static std::uint64_t g_bae_mix_direct = 0;
+static std::uint64_t g_bae_mix_queued = 0;
+
+static std::int16_t bae_pcm_peak_abs(const std::int16_t *samples, const std::size_t count) {
+    std::int16_t peak = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const int v = std::abs(static_cast<int>(samples[i]));
+        if (v > peak) {
+            peak = static_cast<std::int16_t>(v);
+        }
+    }
+    return peak;
+}
+
+static void bae_mix_log(const char *path, const std::size_t frame_count,
+                          const std::int16_t peak, const std::size_t queue_samples) {
+    if (!global_baeout_stream) {
+        return;
+    }
+
+    ++g_bae_mix_calls;
+    if (peak == 0) {
+        ++g_bae_mix_zero_peak;
+    }
+
+    const bool suspended =
+        global_baedriver && global_baedriver->suspending();
+    const bool log_now =
+        (g_bae_mix_calls <= 5U) ||
+        (peak > 0 && g_bae_mix_calls <= 20U) ||
+        ((g_bae_mix_calls % 200U) == 0U);
+
+    if (!log_now) {
+        return;
+    }
+
+    LOG_WARN(eka2l1::DRIVER_AUD,
+        "[bae-mix] pull lr={} {}Hz {}ch frames={} peak={} path={} "
+        "queue_samples={} slice_samples={} suspended={} vol={} "
+        "stats(calls={} zero_peak={} direct={} queued={})",
+        static_cast<const void *>(global_baeout_stream.get()),
+        global_baeout_stream->get_sample_rate(),
+        static_cast<unsigned>(global_baeout_stream->get_channels()),
+        frame_count, peak, path, queue_samples,
+        static_cast<unsigned>(BAE_GetMaxSamplePerSlice()),
+        suspended ? 1 : 0,
+        global_baeout_stream->get_volume(),
+        g_bae_mix_calls, g_bae_mix_zero_peak,
+        g_bae_mix_direct, g_bae_mix_queued);
+}
 
 extern "C" {
 void BAE_PrintHexDump(void *address, long length) {
@@ -324,45 +380,69 @@ int BAE_SetFileLength(long fileReference, unsigned long newSize) {
 }
 
 static std::size_t minibae_data_callback(std::int16_t *buffer, const std::size_t frame_count) {
+    if (!global_baeout_stream) {
+        return 0;
+    }
+
     const std::size_t total_to_grab = global_baeout_stream->get_channels() * frame_count;
 
     if (global_baedriver && global_baedriver->suspending()) {
         std::memset(buffer, 0, total_to_grab * sizeof(std::int16_t));
+        bae_mix_log("suspended", frame_count, 0, bae_buffer_queue.size());
         return frame_count;
     }
 
     auto value = BAE_GetMaxSamplePerSlice() * global_baeout_stream->get_channels();
-    if (bae_11ms_buffer.size() < value) {
-        bae_11ms_buffer.resize(value);
+    if (bae_11ms_buffer.size() < static_cast<std::size_t>(value)) {
+        bae_11ms_buffer.resize(static_cast<std::size_t>(value));
     }
 
-    if ((bae_buffer_queue.size() == 0) && (total_to_grab == value)) {
+    if ((bae_buffer_queue.size() == 0) && (total_to_grab == static_cast<std::size_t>(value))) {
         // Directly build and submit, no need to go through queue
-        BAE_BuildMixerSlice(nullptr, buffer, static_cast<long>(total_to_grab * 2), static_cast<long>(frame_count));
+        BAE_BuildMixerSlice(nullptr, buffer, static_cast<long>(total_to_grab * 2),
+            static_cast<long>(frame_count));
+        ++g_bae_mix_direct;
+        bae_mix_log("direct", frame_count,
+            bae_pcm_peak_abs(buffer, total_to_grab), bae_buffer_queue.size());
         return frame_count;
     }
 
+    ++g_bae_mix_queued;
     while (bae_buffer_queue.size() < total_to_grab) {
         // Keep building until enough to grab some frames
-        BAE_BuildMixerSlice(nullptr, bae_11ms_buffer.data(), static_cast<long>(total_to_grab * 2), static_cast<long>(frame_count));
-        bae_buffer_queue.push(bae_11ms_buffer.data(), value);
+        BAE_BuildMixerSlice(nullptr, bae_11ms_buffer.data(),
+            static_cast<long>(total_to_grab * 2), static_cast<long>(frame_count));
+        bae_buffer_queue.push(bae_11ms_buffer.data(), static_cast<std::size_t>(value));
     }
 
     std::vector<std::int16_t> received = bae_buffer_queue.pop(total_to_grab);
     std::memcpy(buffer, received.data(), received.size() * 2);
 
     if (received.size() < total_to_grab) {
-        std::memset(buffer + received.size(), 0, total_to_grab - received.size());
+        std::memset(buffer + received.size(), 0,
+            (total_to_grab - received.size()) * sizeof(std::int16_t));
     }
+
+    bae_mix_log("queued", frame_count,
+        bae_pcm_peak_abs(buffer, total_to_grab), bae_buffer_queue.size());
     return frame_count;
 }
 
 void BAE_SetActiveAudioDriver(eka2l1::drivers::audio_driver *driver) {
     if (global_baeout_stream && (driver != global_baedriver)) {
+        LOG_WARN(eka2l1::DRIVER_AUD,
+            "[bae-mix] SetActiveAudioDriver swap lr={} -> new driver",
+            static_cast<const void *>(global_baeout_stream.get()));
         global_baeout_stream->stop();
+        eka2l1::drivers::detail::tag_next_output_stream("bae.set_active_driver");
         global_baeout_stream = driver->new_output_stream(global_baeout_stream->get_sample_rate(),
             global_baeout_stream->get_channels(), minibae_data_callback);
         global_baeout_stream->start();
+        LOG_WARN(eka2l1::DRIVER_AUD,
+            "[bae-mix] SetActiveAudioDriver new lr={} {}Hz {}ch",
+            static_cast<const void *>(global_baeout_stream.get()),
+            global_baeout_stream->get_sample_rate(),
+            static_cast<unsigned>(global_baeout_stream->get_channels()));
     }
 
     global_baedriver = driver;
@@ -387,13 +467,37 @@ int BAE_AquireAudioCard(void *threadContext, unsigned long sampleRate, unsigned 
         return -1;
     }
 
+    if (!global_baedriver) {
+        LOG_WARN(eka2l1::DRIVER_AUD,
+            "[bae-mix] AquireAudioCard FAILED no driver {}Hz {}ch",
+            sampleRate, channels);
+        return -1;
+    }
+
+    eka2l1::drivers::detail::tag_next_output_stream("bae.acquire_audio_card");
     auto new_stream = global_baedriver->new_output_stream(sampleRate, static_cast<std::uint8_t>(channels), minibae_data_callback);
     if (!new_stream) {
+        LOG_WARN(eka2l1::DRIVER_AUD,
+            "[bae-mix] AquireAudioCard FAILED new_output_stream {}Hz {}ch",
+            sampleRate, channels);
         return -1;
+    }
+
+    if (global_baeout_stream) {
+        LOG_WARN(eka2l1::DRIVER_AUD,
+            "[bae-mix] AquireAudioCard replace old lr={} -> new lr={}",
+            static_cast<const void *>(global_baeout_stream.get()),
+            static_cast<const void *>(new_stream.get()));
     }
 
     global_baeout_stream = std::move(new_stream);
     global_baeout_stream->start();
+    bae_buffer_queue.reset();
+
+    LOG_WARN(eka2l1::DRIVER_AUD,
+        "[bae-mix] AquireAudioCard OK lr={} {}Hz {}ch bits={} playing=1",
+        static_cast<const void *>(global_baeout_stream.get()),
+        sampleRate, channels, bits);
 
     return 0;
 }
@@ -401,7 +505,13 @@ int BAE_AquireAudioCard(void *threadContext, unsigned long sampleRate, unsigned 
 // Release and free audio card.
 // return 0 if ok, -1 if failed.
 int BAE_ReleaseAudioCard(void *threadContext) {
+    LOG_WARN(eka2l1::DRIVER_AUD,
+        "[bae-mix] ReleaseAudioCard lr={}",
+        global_baeout_stream
+            ? static_cast<const void *>(global_baeout_stream.get())
+            : nullptr);
     global_baeout_stream.reset();
+    bae_buffer_queue.reset();
     return 0;
 }
 
@@ -411,12 +521,18 @@ int BAE_Mute(void) {
     if (global_originalvolume < 0.0f) {
         global_originalvolume = global_baeout_stream->get_volume();
         global_baeout_stream->set_volume(0.0f);
+        LOG_WARN(eka2l1::DRIVER_AUD, "[bae-mix] Mute lr={} saved_vol={}",
+            static_cast<const void *>(global_baeout_stream.get()),
+            global_originalvolume);
     }
     return 0;
 }
 
 int BAE_Unmute(void) {
     if (global_originalvolume >= 0.0f) {
+        LOG_WARN(eka2l1::DRIVER_AUD, "[bae-mix] Unmute lr={} restore_vol={}",
+            static_cast<const void *>(global_baeout_stream.get()),
+            global_originalvolume);
         global_baeout_stream->set_volume(global_originalvolume);
         global_originalvolume = -1.0f;
     }

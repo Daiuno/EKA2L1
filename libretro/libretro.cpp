@@ -410,13 +410,19 @@ RETRO_API void retro_run(void) {
     }
 
     if (st.stage_two_done && st.symsys) {
+        if (st.audio_driver) {
+            st.audio_driver->service_carry();
+        }
         EKA2L1_LR_TRACE("retro_run #%llu: symbian frame", static_cast<unsigned long long>(frame));
         run_symbian_frame(st);
+        if (st.audio_driver) {
+            st.audio_driver->service_carry();
+        }
     }
 
     if (st.stage_two_done && st.audio_driver) {
         EKA2L1_LR_TRACE("retro_run #%llu: audio pump", static_cast<unsigned long long>(frame));
-        st.audio_driver->pump(st.symsys.get());
+        st.audio_driver->pump();
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));

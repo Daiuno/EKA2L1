@@ -78,6 +78,14 @@ namespace eka2l1 {
         void setup_log(std::shared_ptr<base_logger> extra_logger);
         void toggle_console();
         bool is_console_enabled();
+
+#if defined(EKA2L1_LIBRETRO)
+        // Forward spdlog output to the libretro frontend and optional file.
+        // level uses retro_log_level values (0=debug .. 3=error).
+        using libretro_log_sink_fn = void (*)(int level, const char *msg);
+        void attach_libretro_log_sink(libretro_log_sink_fn fn,
+                                      const char *file_dir = nullptr);
+#endif
     }
 }
 

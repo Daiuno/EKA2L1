@@ -19,12 +19,14 @@
 #include <common/algorithm.h>
 #include <common/fileutils.h>
 #include <common/log.h>
+#include <common/path.h>
 #include <common/platform.h>
 #include <common/pystr.h>
 
 #include <spdlog/spdlog.h>
 
 #include <iostream>
+#include <cstring>
 #include <memory>
 
 #ifdef _MSC_VER
@@ -195,6 +197,68 @@ namespace eka2l1 {
                 //logger->clear();
             }
         };
+
+#if defined(EKA2L1_LIBRETRO)
+        struct libretro_forward_sink final
+            : public spdlog::sinks::base_sink<std::mutex> {
+            libretro_log_sink_fn forward = nullptr;
+
+            explicit libretro_forward_sink(libretro_log_sink_fn fn)
+                : forward(fn) {}
+
+        protected:
+            void sink_it_(const spdlog::details::log_msg &msg) override {
+                if (!forward) {
+                    return;
+                }
+                spdlog::memory_buf_t formatted;
+                base_sink<std::mutex>::formatter_->format(msg, formatted);
+                const std::string text = fmt::to_string(formatted);
+
+                int level = 1; // RETRO_LOG_INFO
+                switch (msg.level) {
+                case spdlog::level::trace:
+                case spdlog::level::debug:
+                    level = 0;
+                    break;
+                case spdlog::level::warn:
+                    level = 2;
+                    break;
+                case spdlog::level::err:
+                case spdlog::level::critical:
+                    level = 3;
+                    break;
+                default:
+                    break;
+                }
+                forward(level, text.c_str());
+            }
+
+            void flush_() override {}
+        };
+
+        void attach_libretro_log_sink(const libretro_log_sink_fn fn,
+                                      const char *file_dir) {
+            if (!already_setup || !color_dist_sink || !fn) {
+                return;
+            }
+
+            color_dist_sink->add_sink(
+                std::make_shared<libretro_forward_sink>(fn));
+
+            if (file_dir && file_dir[0] != '\0') {
+                try {
+                    const std::string path =
+                        add_path(file_dir, "EKA2L1.log");
+                    color_dist_sink->add_sink(
+                        std::make_shared<spdlog::sinks::basic_file_sink_mt>(
+                            path, true));
+                } catch (const spdlog::spdlog_ex &) {
+                    // Sandbox or permission issue — frontend sink still works.
+                }
+            }
+        }
+#endif
 
         void setup_log(std::shared_ptr<base_logger> gui_logger) {
             if (already_setup) {

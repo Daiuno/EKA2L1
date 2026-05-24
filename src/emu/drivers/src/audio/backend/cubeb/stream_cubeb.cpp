@@ -89,7 +89,15 @@ namespace eka2l1::drivers {
             return static_cast<std::size_t>(frames);
         }
 
-        return callback_(output_buffer, frames);
+        const std::size_t got =
+            callback_(output_buffer, static_cast<std::size_t>(frames));
+        if (got < static_cast<std::size_t>(frames)) {
+            std::memset(
+                output_buffer + got * internal_channels_, 0,
+                (static_cast<std::size_t>(frames) - got) * internal_channels_ *
+                    sizeof(std::int16_t));
+        }
+        return static_cast<std::size_t>(frames);
     }
     
     bool cubeb_audio_stream_base::current_frame_position_impl(std::uint64_t *pos) {
