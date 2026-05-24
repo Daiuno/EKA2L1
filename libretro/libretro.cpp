@@ -21,8 +21,6 @@
 
 #include <drivers/graphics/backend/ogl/graphics_ogl.h>
 
-#include <drivers/graphics/backend/ogl/graphics_ogl.h>
-
 #include <common/log.h>
 #include <common/path.h>
 #include <common/types.h>
@@ -410,19 +408,16 @@ RETRO_API void retro_run(void) {
     }
 
     if (st.stage_two_done && st.symsys) {
-        if (st.audio_driver) {
-            st.audio_driver->service_carry();
+        // Audio thread pull may have fired MMF more_buffer; service PCM writes
+        // before and after CPU emulation (Android runs these paths in parallel).
+        if (st.audio_driver && st.audio_driver->consume_symbian_pump_request()) {
+            run_symbian_audio_pump(st, 2);
         }
         EKA2L1_LR_TRACE("retro_run #%llu: symbian frame", static_cast<unsigned long long>(frame));
         run_symbian_frame(st);
-        if (st.audio_driver) {
-            st.audio_driver->service_carry();
+        if (st.audio_driver && st.audio_driver->consume_symbian_pump_request()) {
+            run_symbian_audio_pump(st, 3);
         }
-    }
-
-    if (st.stage_two_done && st.audio_driver) {
-        EKA2L1_LR_TRACE("retro_run #%llu: audio pump", static_cast<unsigned long long>(frame));
-        st.audio_driver->pump();
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));

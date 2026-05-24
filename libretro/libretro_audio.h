@@ -4,8 +4,10 @@
 #include <drivers/audio/audio.h>
 #include <drivers/audio/stream.h>
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <thread>
 
 namespace eka2l1 {
 class system;
@@ -30,16 +32,24 @@ public:
 
     std::uint32_t native_sample_rate() override { return 44100; }
 
-    // Lightweight MMF pull — safe between symsys->loop() ticks (no submit).
+    // Legacy hooks — audio thread owns pull/mix/submit now (no-ops on main thread).
     void service_carry();
-
-    // More streams → more frequent service_carry during symsys loops (3–6).
+    void service_pending_pcm();
+    bool sfx_needs_symbian_tick() const;
     unsigned service_interval_hint();
-
-    // Wall-clock playback: resample producer PCM into an internal float queue,
-    // then submit 44.1 kHz audio based on real elapsed time (not video fps).
-    // Does not call symsys->loop() — emulation already ran in retro_run.
     void pump();
+
+    // Set by the audio thread when MMF SFX streams need symsys->loop() on the
+    // libretro main thread. retro_run consumes this via consume_symbian_pump_request().
+    bool consume_symbian_pump_request();
+
+private:
+    void audio_thread_main();
+    void run_audio_chunk(std::size_t frames);
+
+    std::thread       audio_thread_;
+    std::atomic<bool> audio_running_{false};
+    std::atomic<bool> symbian_pump_needed_{false};
 };
 
 } // namespace eka2l1::libretro

@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// EKA2L1 libretro audio — wall-clock playback engine.
+// EKA2L1 libretro audio — Cubeb-style dedicated audio thread.
 //
-// Design goals (audio-first, not video-locked):
-//   • Playback rate follows REAL TIME (44100 Hz × Δt), so audio stays at correct
-//     speed even when retro_run / Symbian emulation runs slower than 60 fps.
-//   • Production (MMF pull + resample) fills a float PCM queue each frame.
-//   • Consumption drains the queue by wall-clock; shortages become silence, not
-//     slow-motion or sample-hold stutter.
-//   • Mixing uses float headroom → tanh soft-clip → DC blocker → int16, which
-//     eliminates the hard-clip crackle from multi-stream MMF summing.
+// Android pulls PCM on an independent device/audio thread while Symbian runs
+// elsewhere. libretro mirrors that: a background thread continuously pulls
+// MMF streams, resamples/mixes, and submits 44.1 kHz stereo to the frontend.
+// retro_run only runs Symbian (producer); the audio thread is the consumer.
 
 #include "libretro_audio.h"
 #include "libretro_internal.h"
@@ -18,13 +14,14 @@
 #include <drivers/audio/libretro_stream_tag.h>
 
 #include <common/log.h>
-#include <system/epoc.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -42,20 +39,22 @@ namespace eka2l1::libretro {
 
 namespace {
 
-constexpr std::uint32_t kOutRate     = 44100;
-constexpr std::size_t   kChannels    = 2;
-constexpr unsigned      kVideoFps  = 60;
+constexpr std::uint32_t kOutRate          = 44100;
+constexpr std::size_t   kChannels         = 2;
+constexpr std::size_t   kAudioChunkFrames = 512U; // ~11.6 ms @ 44.1 kHz (Android-like)
 
-constexpr unsigned kMaxFillPasses      = 6;
-constexpr unsigned kMaxPumpSteps       = 6;
-constexpr std::size_t kMaxCarryFrames  = 24000;
-constexpr unsigned kAudioDiagInterval  = 120; // ~2 s at 60 fps
+constexpr unsigned kMaxPullRounds       = 8;
+constexpr unsigned kDeferredPullPasses  = 8;
+constexpr std::size_t kMaxCarryFrames   = 24000;
+constexpr unsigned kAudioDiagInterval   = 120; // ~1.4 s at audio-thread rate
+
+// Mix quieter than this is treated as digital silence (reduces idle hiss).
+constexpr float kNoiseGateLinear = 1.0f / 1024.0f;
 
 static std::atomic<std::uint64_t> g_pump_serial{0};
 
-// Max queued PCM before submit (~50 ms). Excess is dropped from the front (oldest).
-constexpr std::size_t kPendingCapFrames =
-    static_cast<std::size_t>(kOutRate) * 50U / 1000U;
+// Max queued PCM per chunk (should not accumulate across chunks).
+constexpr std::size_t kPendingCapFrames = kAudioChunkFrames * 2U;
 
 // ---------------------------------------------------------------------------
 // DSP helpers
@@ -105,10 +104,24 @@ public:
         , source_tag_(source_tag ? source_tag : "unknown") {
         const std::uint8_t ch = channels ? channels : 1;
         carry_.reserve(
-            ((sample_rate ? sample_rate : 8000U) / kVideoFps + 8U) * ch);
+            ((sample_rate ? sample_rate : 8000U) * kAudioChunkFrames / kOutRate + 8U) * ch);
     }
 
     ~libretro_output_stream() override;
+
+    void prepare_release() {
+        alive_.store(false, std::memory_order_release);
+        playing_.store(false, std::memory_order_release);
+        pausing_.store(false, std::memory_order_release);
+        cb_ = nullptr;
+        while (in_pull_.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+    }
+
+    bool is_alive() const {
+        return alive_.load(std::memory_order_acquire);
+    }
 
     bool start() override {
         pausing_.store(false, std::memory_order_release);
@@ -161,17 +174,19 @@ public:
             return 1;
         }
         return std::max<std::size_t>(
-            1U, static_cast<std::size_t>(sample_rate) / kVideoFps);
+            1U, static_cast<std::size_t>(
+                (static_cast<std::uint64_t>(sample_rate) * kAudioChunkFrames) /
+                static_cast<std::uint64_t>(kOutRate)));
     }
 
-    // ~100 ms for 44.1 kHz BGM; ~40 ms for 16–22 kHz MMF SFX (short transients).
+    // ~100 ms for 44.1 kHz BGM; ~80 ms for 16–22 kHz MMF SFX (preserve tails).
     std::size_t target_carry_frames() const {
         const std::size_t chunk = pull_chunk();
         if (sample_rate == 0) {
             return chunk * 6U;
         }
         const std::uint32_t cap_ms =
-            (sample_rate <= 22050U) ? 40U : 100U;
+            (sample_rate <= 22050U) ? 80U : 100U;
         return std::max(chunk * 6U,
             static_cast<std::size_t>(sample_rate) * cap_ms / 1000U);
     }
@@ -200,7 +215,8 @@ public:
     }
 
     void service_pull() {
-        if (!playing_.load(std::memory_order_acquire) || !cb_) {
+        if (!alive_.load(std::memory_order_acquire) ||
+            !playing_.load(std::memory_order_acquire) || !cb_) {
             return;
         }
         shed_carry_latency();
@@ -208,11 +224,22 @@ public:
         if (carry_frames_ >= target) {
             return;
         }
-        pull(std::min(pull_chunk(), target - carry_frames_));
+        const unsigned passes = kDeferredPullPasses;
+        for (unsigned p = 0; p < passes; ++p) {
+            if (carry_frames_ >= target) {
+                break;
+            }
+            const std::size_t before = carry_frames_;
+            pull(std::min(pull_chunk(), target - carry_frames_));
+            if (carry_frames_ <= before) {
+                break;
+            }
+        }
     }
 
     std::size_t pull(const std::size_t n_frames_in) {
-        if (n_frames_in == 0 || !cb_) {
+        if (!alive_.load(std::memory_order_acquire) ||
+            n_frames_in == 0 || !cb_) {
             return 0;
         }
         const std::uint8_t ch = get_channels();
@@ -241,15 +268,55 @@ public:
             return 0;
         }
 
+        const eka2l1::drivers::data_callback cb = cb_;
+        if (!cb) {
+            return 0;
+        }
+
+        struct pull_guard {
+            std::atomic<int> &counter;
+            explicit pull_guard(std::atomic<int> &c)
+                : counter(c) {
+                counter.fetch_add(1, std::memory_order_acq_rel);
+            }
+            ~pull_guard() {
+                counter.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } guard(in_pull_);
+
+        if (!alive_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+
+        const eka2l1::drivers::data_callback live_cb = cb_;
+        if (!live_cb) {
+            return 0;
+        }
+
         const std::size_t old = carry_.size();
         carry_.resize(old + n_frames * ch);
-        const std::size_t got = cb_(carry_.data() + old, n_frames);
+        const std::size_t got = live_cb(carry_.data() + old, n_frames);
         if (got == 0) {
             carry_.resize(old);
             return 0;
         }
         if (got < n_frames) {
             carry_.resize(old + got * ch);
+        }
+        // MMF often pads with zero PCM; don't fill SFX carry with silence.
+        if (sample_rate > 0 && sample_rate <= 22050U) {
+            std::int16_t peak = 0;
+            const std::size_t samples = got * ch;
+            for (std::size_t i = 0; i < samples; ++i) {
+                const int v = std::abs(static_cast<int>(carry_[old + i]));
+                if (v > peak) {
+                    peak = static_cast<std::int16_t>(v);
+                }
+            }
+            if (peak == 0) {
+                carry_.resize(old);
+                return 0;
+            }
         }
         carry_frames_ += got;
         frames_consumed_.fetch_add(got, std::memory_order_relaxed);
@@ -290,7 +357,8 @@ public:
     }
 
     std::size_t peek_out_frames(const std::size_t max_out) const {
-        if (!playing_.load(std::memory_order_acquire)) {
+        if (!alive_.load(std::memory_order_acquire) ||
+            !playing_.load(std::memory_order_acquire)) {
             return 0;
         }
         if (channels == 0 || sample_rate == 0 || carry_frames_ == 0) {
@@ -310,7 +378,7 @@ public:
         return max_out;
     }
 
-    void ensure_source(eka2l1::system *symsys, int &os_ticks,
+    void ensure_source(eka2l1::system * /*symsys*/, int & /*os_ticks*/,
                        const std::size_t min_src_frames) {
         if (!playing_.load(std::memory_order_acquire) || !cb_) {
             return;
@@ -320,16 +388,11 @@ public:
         }
         const std::size_t chunk = pull_chunk();
         for (unsigned p = 0;
-             p < kMaxFillPasses && carry_frames_ < min_src_frames; ++p) {
+             p < kMaxPullRounds && carry_frames_ < min_src_frames; ++p) {
             const std::size_t before = carry_frames_;
             pull(std::min(min_src_frames - carry_frames_, chunk));
-            if (carry_frames_ >= min_src_frames) {
-                return;
-            }
-            if (symsys && os_ticks > 0 && carry_frames_ == before &&
-                p + 1 < kMaxFillPasses) {
-                symsys->loop();
-                --os_ticks;
+            if (carry_frames_ >= min_src_frames || carry_frames_ <= before) {
+                break;
             }
         }
     }
@@ -337,7 +400,8 @@ public:
     // Resample up to `max_out` stereo frames into `acc` (+=, interleaved float).
     std::size_t produce_into(std::vector<float> &acc, const std::size_t max_out,
                              const float gain) {
-        if (!playing_.load(std::memory_order_acquire)) {
+        if (!alive_.load(std::memory_order_acquire) ||
+            !playing_.load(std::memory_order_acquire)) {
             return 0;
         }
         if (channels == 0 || sample_rate == 0 || carry_frames_ == 0) {
@@ -401,8 +465,10 @@ public:
 private:
     eka2l1::drivers::data_callback cb_;
     const char                     *source_tag_;
+    std::atomic_bool                alive_{true};
     std::atomic_bool                playing_{false};
     std::atomic_bool                pausing_{false};
+    std::atomic<int>                in_pull_{0};
     std::atomic<std::uint64_t>      frames_consumed_{0};
     std::atomic<float>              volume_{1.0f};
 };
@@ -429,13 +495,11 @@ public:
 struct audio_engine {
     std::mutex                            lock;
     std::vector<libretro_output_stream *> streams;
-    std::vector<float>                    pending;   // interleaved stereo float
-    std::vector<float>                    batch;     // temp mix buffer
+    std::vector<float>                    pending;
+    std::vector<float>                    batch;
     std::vector<std::int16_t>             out_pcm;
     dc_blocker                            dc_l;
     dc_blocker                            dc_r;
-    std::chrono::steady_clock::time_point last_submit{};
-    bool                                  clock_on = false;
 };
 
 static audio_engine g_eng;
@@ -444,60 +508,21 @@ std::size_t pending_frames() {
     return g_eng.pending.size() / kChannels;
 }
 
-void trim_pending_tail() {
-    const std::size_t cap = kPendingCapFrames * kChannels;
-    if (g_eng.pending.size() <= cap) {
-        return;
-    }
-    // Drop oldest samples first so playback catches up to real time.
-    const std::size_t drop = g_eng.pending.size() - cap;
-    g_eng.pending.erase(
-        g_eng.pending.begin(),
-        g_eng.pending.begin() + static_cast<std::ptrdiff_t>(drop));
-}
-
-void shed_pending_latency(const std::size_t need_frames) {
-    const std::size_t max_pending =
-        std::max(need_frames, kPendingCapFrames);
-    const std::size_t cur = pending_frames();
-    if (cur <= max_pending) {
-        return;
-    }
-    const std::size_t drop = cur - max_pending;
-    g_eng.pending.erase(
-        g_eng.pending.begin(),
-        g_eng.pending.begin() +
-            static_cast<std::ptrdiff_t>(drop * kChannels));
-}
-
-std::size_t count_playing() {
-    std::size_t n = 0;
-    for (auto *s : g_eng.streams) {
-        if (s && s->is_playing()) {
-            ++n;
-        }
-    }
-    return n;
-}
-
-// Mix one aligned batch into pending.
-// Starved streams (peek == 0) are skipped so combat SFX cannot mute BGM.
+// Mix up to max_out frames per stream independently (BAE-style), then sum.
+// Starved streams (peek == 0) are skipped so one dry SFX path cannot mute BGM.
 std::size_t produce_batch(const float master_v, const std::size_t max_out) {
-    std::size_t batch_frames = max_out;
-    std::size_t n_contrib    = 0;
+    std::size_t n_contrib = 0;
 
     for (auto *s : g_eng.streams) {
-        if (!s || !s->is_playing()) {
+        if (!s || !s->is_alive() || !s->is_playing()) {
             continue;
         }
-        const std::size_t peek = s->peek_out_frames(max_out);
-        if (peek == 0) {
+        if (s->peek_out_frames(max_out) == 0) {
             continue;
         }
-        batch_frames = std::min(batch_frames, peek);
         ++n_contrib;
     }
-    if (n_contrib == 0 || batch_frames == 0) {
+    if (n_contrib == 0) {
         return 0;
     }
 
@@ -506,41 +531,70 @@ std::size_t produce_batch(const float master_v, const std::size_t max_out) {
             ? 1.0f / std::sqrt(static_cast<float>(n_contrib))
             : 1.0f;
 
-    g_eng.batch.assign(batch_frames * kChannels, 0.0f);
+    g_eng.batch.assign(max_out * kChannels, 0.0f);
+    std::size_t max_produced = 0;
     for (auto *s : g_eng.streams) {
-        if (!s || !s->is_playing()) {
+        if (!s || !s->is_alive() || !s->is_playing()) {
             continue;
         }
         if (s->peek_out_frames(max_out) == 0) {
             continue;
         }
-        s->produce_into(g_eng.batch, batch_frames, master_v * mix_gain);
+        const std::size_t got =
+            s->produce_into(g_eng.batch, max_out, master_v * mix_gain);
+        max_produced = std::max(max_produced, got);
+    }
+    if (max_produced == 0) {
+        return 0;
     }
 
     const std::size_t old = g_eng.pending.size();
-    g_eng.pending.resize(old + batch_frames * kChannels);
-    for (std::size_t i = 0; i < batch_frames * kChannels; ++i) {
+    g_eng.pending.resize(old + max_out * kChannels);
+    for (std::size_t i = 0; i < max_out * kChannels; ++i) {
         g_eng.pending[old + i] = g_eng.batch[i];
     }
-    return batch_frames;
+    return max_produced;
 }
 
-std::size_t wallclock_frames_needed(const double dt_sec) {
-    double dt = dt_sec;
-    if (dt <= 0.0) {
-        dt = 1.0 / static_cast<double>(kVideoFps);
-    }
-    dt = std::clamp(dt, 1.0 / 200.0, 0.120);
-    return static_cast<std::size_t>(
-        std::lround(static_cast<double>(kOutRate) * dt));
-}
-
-void finalize_and_submit(const std::size_t frames) {
+void finalize_and_submit(const std::size_t frames, const bool force_silent) {
     if (frames == 0 || !audio_batch_cb) {
         return;
     }
 
     g_eng.out_pcm.resize(frames * kChannels);
+
+    if (force_silent) {
+        std::memset(g_eng.out_pcm.data(), 0,
+                    frames * kChannels * sizeof(std::int16_t));
+        g_eng.dc_l.reset();
+        g_eng.dc_r.reset();
+        audio_batch_cb(g_eng.out_pcm.data(), frames);
+        g_eng.pending.clear();
+        return;
+    }
+
+    float mix_peak = 0.0f;
+    for (std::size_t f = 0; f < frames; ++f) {
+        float l = 0.0f;
+        float r = 0.0f;
+        if (f * kChannels + 1 < g_eng.pending.size()) {
+            l = g_eng.pending[f * kChannels + 0];
+            r = g_eng.pending[f * kChannels + 1];
+        }
+        mix_peak = std::max(mix_peak, std::abs(l));
+        mix_peak = std::max(mix_peak, std::abs(r));
+    }
+
+    if (mix_peak < kNoiseGateLinear) {
+        std::memset(g_eng.out_pcm.data(), 0,
+                    frames * kChannels * sizeof(std::int16_t));
+        g_eng.dc_l.reset();
+        g_eng.dc_r.reset();
+        audio_batch_cb(g_eng.out_pcm.data(), frames);
+        g_eng.pending.clear();
+        return;
+    }
+
     for (std::size_t f = 0; f < frames; ++f) {
         float l = 0.0f;
         float r = 0.0f;
@@ -570,6 +624,7 @@ void finalize_and_submit(const std::size_t frames) {
 } // namespace
 
 libretro_output_stream::~libretro_output_stream() {
+    prepare_release();
     std::lock_guard<std::mutex> guard(g_eng.lock);
     auto &v = g_eng.streams;
     v.erase(std::remove(v.begin(), v.end(), this), v.end());
@@ -580,9 +635,16 @@ libretro_audio_driver::libretro_audio_driver(std::uint32_t initial_master_volume
     : eka2l1::drivers::audio_driver(initial_master_volume, preferred_midi) {
     BAE_SetActiveAudioDriver(this);
     g_eng.pending.reserve(kPendingCapFrames * kChannels);
+    audio_running_.store(true, std::memory_order_release);
+    audio_thread_ = std::thread(&libretro_audio_driver::audio_thread_main, this);
+    LOG_WARN(DRIVER_AUD, "[eka2l1-lr-audio] dedicated audio thread started");
 }
 
 libretro_audio_driver::~libretro_audio_driver() {
+    audio_running_.store(false, std::memory_order_release);
+    if (audio_thread_.joinable()) {
+        audio_thread_.join();
+    }
     BAE_DriverDeactivated(this);
     std::lock_guard<std::mutex> guard(g_eng.lock);
     g_eng.streams.clear();
@@ -598,14 +660,14 @@ libretro_audio_driver::new_output_stream(std::uint32_t sample_rate,
 
     auto stream = std::make_unique<libretro_output_stream>(
         this, sample_rate, channels, std::move(callback), source);
-    LOG_WARN(DRIVER_AUD,
-        "[eka2l1-lr-audio] new output stream {} Hz {} ch ptr={} src={} (total {})",
-        sample_rate, static_cast<unsigned>(channels ? channels : 1),
-        static_cast<const void *>(stream.get()), source,
-        g_eng.streams.size() + 1);
     {
         std::lock_guard<std::mutex> guard(g_eng.lock);
         g_eng.streams.push_back(stream.get());
+        LOG_WARN(DRIVER_AUD,
+            "[eka2l1-lr-audio] new output stream {} Hz {} ch ptr={} src={} (total {})",
+            sample_rate, static_cast<unsigned>(channels ? channels : 1),
+            static_cast<const void *>(stream.get()), source,
+            g_eng.streams.size());
     }
     return stream;
 }
@@ -617,162 +679,90 @@ libretro_audio_driver::new_input_stream(std::uint32_t sample_rate,
     return std::make_unique<null_input_stream>(this, sample_rate, channels);
 }
 
-void libretro_audio_driver::service_carry() {
-    std::vector<libretro_output_stream *> playing;
-    {
-        std::lock_guard<std::mutex> guard(g_eng.lock);
-        playing.reserve(g_eng.streams.size());
-        for (auto *s : g_eng.streams) {
-            if (s && s->is_playing()) {
-                playing.push_back(s);
-            }
-        }
-    }
-    for (auto *s : playing) {
-        s->service_pull();
-    }
+void libretro_audio_driver::service_carry() {}
+
+void libretro_audio_driver::service_pending_pcm() {}
+
+bool libretro_audio_driver::sfx_needs_symbian_tick() const {
+    return symbian_pump_needed_.load(std::memory_order_acquire);
+}
+
+bool libretro_audio_driver::consume_symbian_pump_request() {
+    return symbian_pump_needed_.exchange(false, std::memory_order_acq_rel);
 }
 
 unsigned libretro_audio_driver::service_interval_hint() {
-    std::lock_guard<std::mutex> guard(g_eng.lock);
-    const std::size_t n = count_playing();
-    if (n >= 3U) {
-        return 3U;
-    }
-    if (n >= 2U) {
-        return 4U;
-    }
     return 6U;
 }
 
 void libretro_audio_driver::pump() {
-    if (!audio_batch_cb) {
+    // Playback is driven by audio_thread_main().
+}
+
+void libretro_audio_driver::run_audio_chunk(const std::size_t frames) {
+    if (frames == 0 || !audio_batch_cb) {
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
-    double dt = 1.0 / static_cast<double>(kVideoFps);
+    // Snapshot stream list, then pull WITHOUT holding g_eng.lock.
+    // pull() may invoke MMF more_buffer on the main Symbian thread; holding
+    // g_eng.lock here deadlocks with new_output_stream() on that thread.
+    // prepare_release() waits for in_pull_ so snapshot pointers stay valid.
+    std::vector<libretro_output_stream *> snapshot;
     {
         std::lock_guard<std::mutex> guard(g_eng.lock);
-        if (g_eng.clock_on) {
-            dt = std::chrono::duration<double>(now - g_eng.last_submit).count();
-        } else {
-            g_eng.clock_on = true;
+        snapshot = g_eng.streams;
+    }
+
+    for (unsigned round = 0; round < kMaxPullRounds; ++round) {
+        std::size_t carry_before = 0;
+        for (auto *s : snapshot) {
+            if (s && s->is_alive()) {
+                carry_before += s->carry_frames_;
+            }
+        }
+        for (auto *s : snapshot) {
+            if (s && s->is_alive() && s->is_playing()) {
+                s->service_pull();
+            }
+        }
+        std::size_t carry_after = 0;
+        for (auto *s : snapshot) {
+            if (s && s->is_alive()) {
+                carry_after += s->carry_frames_;
+            }
+        }
+        if (carry_after == carry_before) {
+            break;
         }
     }
 
-    const std::size_t need_frames = wallclock_frames_needed(dt);
-
-    // --- Production (outside long lock; symsys ticks allowed) ---------------
-    std::vector<libretro_output_stream *> active;
-    {
-        std::lock_guard<std::mutex> guard(g_eng.lock);
-        active.reserve(g_eng.streams.size());
-        for (auto *s : g_eng.streams) {
-            if (s && s->is_playing()) {
-                active.push_back(s);
-            }
+    for (auto *s : snapshot) {
+        if (!s || !s->is_alive() || !s->is_playing()) {
+            continue;
+        }
+        // 16–22 kHz MMF SFX starve when Symbian hasn't refilled yet.
+        const std::size_t low_water =
+            std::max<std::size_t>(s->pull_chunk() * 2U, 64U);
+        if (s->carry_frames_ < low_water) {
+            symbian_pump_needed_.store(true, std::memory_order_release);
+            break;
         }
     }
 
     const float master_v =
         static_cast<float>(master_volume()) / 100.0f;
 
-    // Only produce what this wall-clock interval needs — not pending+need, which
-    // kept ~4500 frames (~100 ms) permanently queued and caused heavy SFX delay.
-    std::size_t target_pending = need_frames;
-    {
-        std::lock_guard<std::mutex> guard(g_eng.lock);
-        shed_pending_latency(need_frames);
-        const std::size_t already = pending_frames();
-        if (already >= need_frames) {
-            target_pending = already;
-        }
-    }
-
-    for (unsigned step = 0; step < kMaxPumpSteps; ++step) {
-        {
-            std::lock_guard<std::mutex> guard(g_eng.lock);
-            if (pending_frames() >= target_pending) {
-                break;
-            }
-        }
-
-        active.clear();
-        {
-            std::lock_guard<std::mutex> guard(g_eng.lock);
-            active.reserve(g_eng.streams.size());
-            for (auto *s : g_eng.streams) {
-                if (s && s->is_playing()) {
-                    active.push_back(s);
-                }
-            }
-        }
-        if (active.empty()) {
-            break;
-        }
-
-        std::size_t carry_before = 0;
-        for (auto *s : active) {
-            carry_before += s->carry_frames_;
-        }
-
-        for (auto *s : active) {
-            s->service_pull();
-        }
-
-        {
-            std::lock_guard<std::mutex> guard(g_eng.lock);
-            if (pending_frames() >= target_pending) {
-                break;
-            }
-            const std::size_t room =
-                kPendingCapFrames > pending_frames()
-                    ? kPendingCapFrames - pending_frames()
-                    : 0;
-            if (room == 0) {
-                break;
-            }
-            const std::size_t still_need =
-                target_pending > pending_frames()
-                    ? target_pending - pending_frames()
-                    : 0;
-            const std::size_t batch_max =
-                std::min({still_need, need_frames, room});
-            if (batch_max == 0) {
-                break;
-            }
-            const std::size_t produced = produce_batch(master_v, batch_max);
-            trim_pending_tail();
-            if (produced == 0) {
-                std::size_t carry_after = 0;
-                for (auto *s : active) {
-                    carry_after += s->carry_frames_;
-                }
-                if (carry_after == carry_before) {
-                    break;
-                }
-            }
-        }
-    }
-
-    // --- Consumption: wall-clock drain (silence if production lagging) -----
-    std::size_t submitted = 0;
-    std::size_t pending_pre_submit = 0;
-    {
-        std::lock_guard<std::mutex> guard(g_eng.lock);
-        pending_pre_submit = pending_frames();
-        submitted = need_frames;
-        finalize_and_submit(need_frames);
-        g_eng.last_submit = now;
-    }
+    std::lock_guard<std::mutex> guard(g_eng.lock);
+    g_eng.pending.clear();
+    const std::size_t produced = produce_batch(master_v, frames);
+    finalize_and_submit(frames, produced == 0);
 
     if ((++g_pump_serial % kAudioDiagInterval) == 0) {
-        std::lock_guard<std::mutex> guard(g_eng.lock);
         std::size_t playing = 0;
         std::string stream_info;
         for (auto *s : g_eng.streams) {
-            if (!s) {
+            if (!s || !s->is_alive()) {
                 continue;
             }
             const bool on = s->is_playing();
@@ -786,10 +776,30 @@ void libretro_audio_driver::pump() {
                 s->carry_frames_, s->carry_peak_abs(), on ? 1 : 0);
         }
         LOG_WARN(DRIVER_AUD,
-            "[eka2l1-lr-audio] submit={} need={} pre_submit={} active={} "
-            "total_streams={}{}",
-            submitted, need_frames, pending_pre_submit, playing,
-            g_eng.streams.size(), stream_info);
+            "[eka2l1-lr-audio] chunk={} active={} total_streams={}{}",
+            frames, playing, g_eng.streams.size(), stream_info);
+    }
+}
+
+void libretro_audio_driver::audio_thread_main() {
+    using clock = std::chrono::steady_clock;
+    const auto period = std::chrono::microseconds(
+        static_cast<long long>(kAudioChunkFrames) * 1000000LL /
+        static_cast<long long>(kOutRate));
+
+    auto next_wake = clock::now();
+
+    while (audio_running_.load(std::memory_order_acquire)) {
+        if (audio_batch_cb) {
+            run_audio_chunk(kAudioChunkFrames);
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            next_wake = clock::now();
+            continue;
+        }
+
+        next_wake += period;
+        std::this_thread::sleep_until(next_wake);
     }
 }
 
