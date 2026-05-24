@@ -25,6 +25,21 @@
 #include <algorithm>
 #include <cstdlib>
 
+namespace {
+
+#if defined(EKA2L1_LIBRETRO)
+// Push-feed is for high-rate MMF SFX (e.g. POP HD 16 kHz mono). Default 8 kHz
+// MMF must stay pull-driven on the audio thread: OS-thread drains run at
+// symsys->loop() speed, not wall clock, which sped up / crackled normal games.
+bool dsp_uses_libretro_push_feed(const std::uint32_t format,
+                                 const std::uint32_t freq) {
+    return format == eka2l1::drivers::PCM16_FOUR_CC_CODE &&
+           freq >= 16000U && freq <= 22050U;
+}
+#endif
+
+} // namespace
+
 namespace eka2l1::drivers {
     dsp_output_stream_shared::dsp_output_stream_shared(drivers::audio_driver *aud)
         : dsp_output_stream()
@@ -69,7 +84,7 @@ namespace eka2l1::drivers {
             stream_->set_volume(static_cast<float>(volume_) / 10.0f);
 
 #if defined(EKA2L1_LIBRETRO)
-        if (stream_ && format_ == PCM16_FOUR_CC_CODE && freq <= 22050U) {
+        if (stream_ && dsp_uses_libretro_push_feed(format_, freq)) {
             eka2l1::libretro::enable_push_feed(stream_.get());
         }
 #endif
@@ -181,7 +196,8 @@ namespace eka2l1::drivers {
             buffer_.push(data, (data_size + 1) / 2);
 
 #if defined(EKA2L1_LIBRETRO)
-            if (stream_ && freq_ <= 22050U && !all_zero && channels_ > 0) {
+            if (stream_ && dsp_uses_libretro_push_feed(format_, freq_) &&
+                !all_zero && channels_ > 0) {
                 const std::size_t sample_count = (data_size + 1) / 2;
                 const std::size_t frames = sample_count / channels_;
                 if (frames > 0) {
