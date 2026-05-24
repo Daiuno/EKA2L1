@@ -1,90 +1,119 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Symbian scheduler for the libretro core.
+// Symbian scheduler for the libretro core (Android/Qt native architecture).
 //
-// Symbian runs on the libretro main thread (retro_run). Audio pull/mix/submit
-// runs on a dedicated background thread (see libretro_audio.cpp).
+// Threading model (matches standalone EKA2L1):
 //
-// Sync GL (create_bitmap, etc.) blocks until the graphics thread dispatches
-// the command. On a background OS thread that deadlocks because nobody pumps
-// the queue. With libretro_gl_set_immediate_submit(true) on the main thread,
-// submit_command_list dispatches inline and sync ITC calls return without
-// waiting — same end result as Qt's dedicated graphics thread, zero IPC.
+//   * Symbian OS thread — continuous symsys->loop(); MMF/audio producers run here.
+//   * Libretro main thread — owns GLES context; drains GL command queue each frame.
+//   * Audio thread — pull/mix/submit (libretro_audio.cpp).
+//
+// GL commands from the OS thread are queued (never immediate-submit). Sync ITC
+// calls (create_bitmap, etc.) block the OS thread until retro_run pumps the
+// queue on the main thread with a live GL context.
 
 #include "libretro_host.h"
 #include "libretro_internal.h"
-#include "libretro_options.h"
 
-#include <kernel/kernel.h>
-#include <kernel/thread.h>
+#include <drivers/audio/libretro_stream_notify.h>
+
+#include <common/thread.h>
 #include <system/epoc.h>
 
+#include <atomic>
 #include <chrono>
+#include <thread>
 
 namespace eka2l1::libretro {
 
 namespace {
 
-// Wall-clock budget per retro_run for ARM emulation. Leaves headroom for
-// audio resample + GL composite within a 60 Hz frame (~16.7 ms).
-constexpr int kDyncomFrameBudgetMs   = 14;
-constexpr int kDynarmicFrameBudgetMs = 8;
+constexpr const char *kOsThreadName = "Symbian OS thread";
 
-void run_symbian_loops(core_state &st, const int budget_ms) {
-    if (!st.symsys || !st.stage_two_done) {
-        return;
+struct os_thread_state {
+    std::thread       thread;
+    std::atomic<bool> started{false};
+    std::atomic<bool> stop_requested{false};
+    unsigned          loop_counter = 0;
+};
+
+os_thread_state g_os;
+
+void os_thread_main(core_state *st) {
+    eka2l1::common::set_thread_name(kOsThreadName);
+    eka2l1::common::set_thread_priority(eka2l1::common::thread_priority_high);
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] %s running\n", kOsThreadName);
+
+    while (!g_os.stop_requested.load(std::memory_order_acquire)) {
+        if (!st || !st->stage_two_done || !st->gl_ready || !st->symsys) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
+        if (st->symsys->should_exit()) {
+            break;
+        }
+
+        st->symsys->loop();
+
+        // MMF more_buffer must run on this thread — never from the audio thread
+        // (JIT/r12l1 deadlocks on kern/MMF locks and SFX go silent).
+        service_push_feed_drains();
+
+        if (st->jit_cpu_backend) {
+            if ((++g_os.loop_counter % 16U) == 0U) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+        }
     }
 
-    const bool dyncom_mode = (options().cpu_backend == 0);
-    const auto deadline =
-        std::chrono::steady_clock::now() +
-        std::chrono::milliseconds(budget_ms);
-
-    int loop_counter = 0;
-
-    do {
-        st.symsys->loop();
-        ++loop_counter;
-
-        if (st.symsys->should_exit()) {
-            break;
-        }
-
-        if (!dyncom_mode) {
-            break;
-        }
-
-        auto *kern = st.symsys->get_kernel_system();
-        if (!kern || !kern->crr_thread()) {
-            break;
-        }
-    } while (std::chrono::steady_clock::now() < deadline);
+    EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] %s exiting\n", kOsThreadName);
 }
 
 } // namespace
 
-void run_symbian_frame(core_state &st) {
-    const bool dyncom_mode = (options().cpu_backend == 0);
-    run_symbian_loops(st, dyncom_mode ? kDyncomFrameBudgetMs : kDynarmicFrameBudgetMs);
-}
-
-void run_symbian_audio_pump(core_state &st, const int budget_ms) {
-    if (budget_ms <= 0) {
+void start_os_thread() {
+    if (g_os.started.load(std::memory_order_acquire)) {
         return;
     }
-    run_symbian_loops(st, budget_ms);
+
+    auto &st = state();
+    if (!st.symsys || !st.stage_two_done) {
+        return;
+    }
+
+    g_os.stop_requested.store(false, std::memory_order_release);
+    g_os.thread = std::thread(os_thread_main, &st);
+    g_os.started.store(true, std::memory_order_release);
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] dedicated Symbian OS thread started (native Android/Qt model)\n");
 }
 
-void notify_os_display_pass_complete() {}
+void stop_os_thread() {
+    if (!g_os.started.load(std::memory_order_acquire)) {
+        return;
+    }
 
-std::size_t wait_for_os_display_pass() {
-    return 0;
+    g_os.stop_requested.store(true, std::memory_order_release);
+
+    auto &st = state();
+    if (st.symsys) {
+        st.symsys->request_exit();
+    }
+
+    if (g_os.thread.joinable()) {
+        g_os.thread.join();
+    }
+
+    g_os.started.store(false, std::memory_order_release);
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] Symbian OS thread stopped\n");
 }
 
-void start_os_thread() {
-    // Single-thread model: symsys->loop() runs inside retro_run().
+bool os_thread_is_running() {
+    return g_os.started.load(std::memory_order_acquire);
 }
-
-void stop_os_thread() {}
 
 } // namespace eka2l1::libretro

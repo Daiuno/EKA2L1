@@ -63,6 +63,7 @@ struct core_state {
     bool stage_two_done = false;
     bool gl_ready      = false;
     bool first_frame   = true;
+    bool jit_cpu_backend = false; // dynarmic — OS thread yields more often
 
     std::string system_dir;
     std::string save_dir;

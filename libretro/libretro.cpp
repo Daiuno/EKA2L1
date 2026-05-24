@@ -359,8 +359,15 @@ RETRO_API void retro_set_controller_port_device(unsigned /*port*/, unsigned /*de
 
 RETRO_API void retro_reset(void) {
     auto &st = state();
+    const bool restart_os = os_thread_is_running();
+    if (restart_os) {
+        stop_os_thread();
+    }
     if (st.symsys) {
         st.symsys->reset();
+    }
+    if (restart_os && st.stage_two_done) {
+        start_os_thread();
     }
 }
 
@@ -401,31 +408,14 @@ RETRO_API void retro_run(void) {
 
     poll_input();
 
-    // Single-thread model: run Symbian on the libretro thread with inline GL
-    // dispatch so sync ITC commands (create_bitmap, etc.) never deadlock.
-    if (st.stage_two_done && st.graphics_driver) {
-        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
-    }
-
-    if (st.stage_two_done && st.symsys) {
-        // Audio thread pull may have fired MMF more_buffer; service PCM writes
-        // before and after CPU emulation (Android runs these paths in parallel).
-        if (st.audio_driver && st.audio_driver->consume_symbian_pump_request()) {
-            run_symbian_audio_pump(st, 2);
-        }
-        EKA2L1_LR_TRACE("retro_run #%llu: symbian frame", static_cast<unsigned long long>(frame));
-        run_symbian_frame(st);
-        if (st.audio_driver && st.audio_driver->consume_symbian_pump_request()) {
-            run_symbian_audio_pump(st, 3);
-        }
+    // Main thread: drain GL queue from the OS thread, then composite to HW FBO.
+    // Symbian CPU/MMF scheduling runs on the dedicated OS thread (libretro_host).
+    if (st.stage_two_done && st.gl_ready && st.graphics_driver) {
+        pump_all_pending_graphics(st);
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));
     render_frame();
-
-    if (st.stage_two_done && st.graphics_driver) {
-        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
-    }
 
     EKA2L1_LR_TRACE("retro_run #%llu leave", static_cast<unsigned long long>(frame));
 }

@@ -20,6 +20,7 @@
 #include <common/log.h>
 #include <drivers/audio/backend/dsp_shared.h>
 #include <drivers/audio/libretro_stream_tag.h>
+#include <drivers/audio/libretro_stream_notify.h>
 
 #include <algorithm>
 #include <cstdlib>
@@ -66,6 +67,12 @@ namespace eka2l1::drivers {
 
         if (stream_)
             stream_->set_volume(static_cast<float>(volume_) / 10.0f);
+
+#if defined(EKA2L1_LIBRETRO)
+        if (stream_ && format_ == PCM16_FOUR_CC_CODE && freq <= 22050U) {
+            eka2l1::libretro::enable_push_feed(stream_.get());
+        }
+#endif
 
         if (!was_already_stopped) {
             stream_->start();
@@ -172,6 +179,19 @@ namespace eka2l1::drivers {
             queue_data_decode(data, data_size);
         } else {
             buffer_.push(data, (data_size + 1) / 2);
+
+#if defined(EKA2L1_LIBRETRO)
+            if (stream_ && freq_ <= 22050U && !all_zero && channels_ > 0) {
+                const std::size_t sample_count = (data_size + 1) / 2;
+                const std::size_t frames = sample_count / channels_;
+                if (frames > 0) {
+                    eka2l1::libretro::push_output_stream_pcm(
+                        stream_.get(),
+                        reinterpret_cast<const std::int16_t *>(data),
+                        frames);
+                }
+            }
+#endif
         }
 
         more_requested = false;

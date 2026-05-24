@@ -3,15 +3,16 @@
 // EKA2L1 libretro audio — Cubeb-style dedicated audio thread.
 //
 // Android pulls PCM on an independent device/audio thread while Symbian runs
-// elsewhere. libretro mirrors that: a background thread continuously pulls
-// MMF streams, resamples/mixes, and submits 44.1 kHz stereo to the frontend.
-// retro_run only runs Symbian (producer); the audio thread is the consumer.
+// on a dedicated OS thread. libretro mirrors that: OS thread runs symsys->loop(),
+// audio thread pulls/mixes, main thread drains GL.
+// retro_run only presents video; it does not run Symbian.
 
 #include "libretro_audio.h"
 #include "libretro_internal.h"
 
 #include <drivers/audio/backend/baeplat_impl.h>
 #include <drivers/audio/libretro_stream_tag.h>
+#include <drivers/audio/libretro_stream_notify.h>
 
 #include <common/log.h>
 
@@ -123,6 +124,45 @@ public:
         return alive_.load(std::memory_order_acquire);
     }
 
+    void set_push_feed(const bool on) {
+        push_feed_.store(on, std::memory_order_release);
+    }
+
+    bool push_feed_enabled() const {
+        return push_feed_.load(std::memory_order_acquire);
+    }
+
+    std::size_t carry_frame_count() const {
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
+        return carry_frames_;
+    }
+
+    // Called from Symbian OS thread when MMF WriteL delivers PCM.
+    void append_push_pcm(const std::int16_t *samples, const std::size_t frames) {
+        if (!samples || frames == 0 ||
+            !alive_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const std::uint8_t ch = get_channels();
+        if (ch == 0) {
+            return;
+        }
+
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
+        if (carry_frames_ + frames > kMaxCarryFrames) {
+            const std::size_t excess =
+                (carry_frames_ + frames) - kMaxCarryFrames;
+            const std::size_t drop_amt = std::min(excess, carry_frames_);
+            if (drop_amt > 0) {
+                drop_unlocked(drop_amt);
+            }
+        }
+        const std::size_t old = carry_.size();
+        carry_.resize(old + frames * ch);
+        std::memcpy(carry_.data() + old, samples, frames * ch * sizeof(std::int16_t));
+        carry_frames_ += frames;
+    }
+
     bool start() override {
         pausing_.store(false, std::memory_order_release);
         playing_.store(true, std::memory_order_release);
@@ -179,26 +219,32 @@ public:
                 static_cast<std::uint64_t>(kOutRate)));
     }
 
-    // ~100 ms for 44.1 kHz BGM; ~80 ms for 16–22 kHz MMF SFX (preserve tails).
+    // ~100 ms for 44.1 kHz BGM; ~150 ms for 16–22 kHz MMF SFX (jitter buffer).
     std::size_t target_carry_frames() const {
         const std::size_t chunk = pull_chunk();
         if (sample_rate == 0) {
             return chunk * 6U;
         }
         const std::uint32_t cap_ms =
-            (sample_rate <= 22050U) ? 80U : 100U;
+            (sample_rate <= 22050U) ? 200U : 100U;
         return std::max(chunk * 6U,
             static_cast<std::size_t>(sample_rate) * cap_ms / 1000U);
     }
 
     void shed_carry_latency() {
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
+        shed_carry_latency_unlocked();
+    }
+
+    void shed_carry_latency_unlocked() {
         const std::size_t target = target_carry_frames();
         if (carry_frames_ > target) {
-            drop(carry_frames_ - target);
+            drop_unlocked(carry_frames_ - target);
         }
     }
 
     std::int16_t carry_peak_abs() const {
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
         std::int16_t peak = 0;
         if (channels == 0 || carry_.empty()) {
             return 0;
@@ -214,25 +260,61 @@ public:
         return peak;
     }
 
+    // MMF ring-buffer drain + more_buffer — OS thread only (see drain_mmf_on_os_thread).
+    void drain_mmf_on_os_thread() {
+        if (!alive_.load(std::memory_order_acquire) ||
+            !playing_.load(std::memory_order_acquire) ||
+            !push_feed_.load(std::memory_order_acquire) || !cb_) {
+            return;
+        }
+        const std::uint8_t ch = get_channels();
+        if (ch == 0) {
+            return;
+        }
+        const eka2l1::drivers::data_callback live_cb = cb_;
+        if (!live_cb) {
+            return;
+        }
+        const std::size_t chunk = pull_chunk();
+        thread_local std::vector<std::int16_t> scratch;
+        for (unsigned p = 0; p < kDeferredPullPasses; ++p) {
+            scratch.resize(chunk * ch);
+            (void)live_cb(scratch.data(), chunk);
+        }
+    }
+
     void service_pull() {
         if (!alive_.load(std::memory_order_acquire) ||
             !playing_.load(std::memory_order_acquire) || !cb_) {
             return;
         }
+        if (push_feed_.load(std::memory_order_acquire)) {
+            shed_carry_latency();
+            return;
+        }
         shed_carry_latency();
         const std::size_t target = target_carry_frames();
-        if (carry_frames_ >= target) {
-            return;
+        {
+            const std::lock_guard<std::mutex> guard(carry_mutex_);
+            if (carry_frames_ >= target) {
+                return;
+            }
         }
         const unsigned passes = kDeferredPullPasses;
         for (unsigned p = 0; p < passes; ++p) {
-            if (carry_frames_ >= target) {
-                break;
+            {
+                const std::lock_guard<std::mutex> guard(carry_mutex_);
+                if (carry_frames_ >= target) {
+                    break;
+                }
             }
             const std::size_t before = carry_frames_;
-            pull(std::min(pull_chunk(), target - carry_frames_));
-            if (carry_frames_ <= before) {
-                break;
+            pull(std::min(pull_chunk(), target - before));
+            {
+                const std::lock_guard<std::mutex> guard(carry_mutex_);
+                if (carry_frames_ >= target || carry_frames_ <= before) {
+                    break;
+                }
             }
         }
     }
@@ -244,27 +326,6 @@ public:
         }
         const std::uint8_t ch = get_channels();
         if (ch == 0) {
-            return 0;
-        }
-
-        std::size_t n_frames = n_frames_in;
-
-        if (carry_frames_ + n_frames > kMaxCarryFrames) {
-            const std::size_t excess =
-                (carry_frames_ + n_frames) - kMaxCarryFrames;
-            const std::size_t drop_amt = std::min(excess, carry_frames_);
-            if (drop_amt > 0) {
-                drop(drop_amt);
-            }
-        }
-
-        shed_carry_latency();
-        const std::size_t target = target_carry_frames();
-        if (carry_frames_ >= target) {
-            return 0;
-        }
-        n_frames = std::min(n_frames, target - carry_frames_);
-        if (n_frames == 0) {
             return 0;
         }
 
@@ -293,6 +354,33 @@ public:
             return 0;
         }
 
+        // Push-feed: carry is filled on write(); MMF drain runs on OS thread only.
+        if (push_feed_.load(std::memory_order_acquire)) {
+            return 0;
+        }
+
+        std::size_t n_frames = n_frames_in;
+        std::lock_guard<std::mutex> carry_guard(carry_mutex_);
+
+        if (carry_frames_ + n_frames > kMaxCarryFrames) {
+            const std::size_t excess =
+                (carry_frames_ + n_frames) - kMaxCarryFrames;
+            const std::size_t drop_amt = std::min(excess, carry_frames_);
+            if (drop_amt > 0) {
+                drop_unlocked(drop_amt);
+            }
+        }
+
+        shed_carry_latency_unlocked();
+        const std::size_t target = target_carry_frames();
+        if (carry_frames_ >= target) {
+            return 0;
+        }
+        n_frames = std::min(n_frames, target - carry_frames_);
+        if (n_frames == 0) {
+            return 0;
+        }
+
         const std::size_t old = carry_.size();
         carry_.resize(old + n_frames * ch);
         const std::size_t got = live_cb(carry_.data() + old, n_frames);
@@ -303,27 +391,17 @@ public:
         if (got < n_frames) {
             carry_.resize(old + got * ch);
         }
-        // MMF often pads with zero PCM; don't fill SFX carry with silence.
-        if (sample_rate > 0 && sample_rate <= 22050U) {
-            std::int16_t peak = 0;
-            const std::size_t samples = got * ch;
-            for (std::size_t i = 0; i < samples; ++i) {
-                const int v = std::abs(static_cast<int>(carry_[old + i]));
-                if (v > peak) {
-                    peak = static_cast<std::int16_t>(v);
-                }
-            }
-            if (peak == 0) {
-                carry_.resize(old);
-                return 0;
-            }
-        }
         carry_frames_ += got;
         frames_consumed_.fetch_add(got, std::memory_order_relaxed);
         return got;
     }
 
     void drop(const std::size_t n) {
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
+        drop_unlocked(n);
+    }
+
+    void drop_unlocked(const std::size_t n) {
         if (n == 0) {
             return;
         }
@@ -361,6 +439,7 @@ public:
             !playing_.load(std::memory_order_acquire)) {
             return 0;
         }
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
         if (channels == 0 || sample_rate == 0 || carry_frames_ == 0) {
             return 0;
         }
@@ -404,6 +483,8 @@ public:
             !playing_.load(std::memory_order_acquire)) {
             return 0;
         }
+
+        const std::lock_guard<std::mutex> guard(carry_mutex_);
         if (channels == 0 || sample_rate == 0 || carry_frames_ == 0) {
             return 0;
         }
@@ -457,7 +538,7 @@ public:
         const std::size_t consumed = static_cast<std::size_t>(std::floor(end));
         frac_pos_ = end - static_cast<double>(consumed);
         if (consumed > 0) {
-            drop(consumed);
+            drop_unlocked(consumed);
         }
         return out;
     }
@@ -465,6 +546,8 @@ public:
 private:
     eka2l1::drivers::data_callback cb_;
     const char                     *source_tag_;
+    mutable std::mutex              carry_mutex_;
+    std::atomic_bool                push_feed_{false};
     std::atomic_bool                alive_{true};
     std::atomic_bool                playing_{false};
     std::atomic_bool                pausing_{false};
@@ -623,6 +706,41 @@ void finalize_and_submit(const std::size_t frames, const bool force_silent) {
 
 } // namespace
 
+void enable_push_feed(eka2l1::drivers::audio_output_stream *stream) {
+    if (!stream) {
+        return;
+    }
+    static_cast<libretro_output_stream *>(stream)->set_push_feed(true);
+}
+
+void push_output_stream_pcm(eka2l1::drivers::audio_output_stream *stream,
+                            const std::int16_t *samples,
+                            const std::size_t frame_count) {
+    if (!stream || !samples || frame_count == 0) {
+        return;
+    }
+    static_cast<libretro_output_stream *>(stream)->append_push_pcm(samples,
+        frame_count);
+}
+
+void service_push_feed_drains() {
+    std::vector<libretro_output_stream *> snapshot;
+    {
+        std::lock_guard<std::mutex> guard(g_eng.lock);
+        snapshot.reserve(g_eng.streams.size());
+        for (auto *s : g_eng.streams) {
+            if (s && s->is_alive() && s->is_playing() && s->push_feed_enabled()) {
+                snapshot.push_back(s);
+            }
+        }
+    }
+    for (auto *s : snapshot) {
+        if (s && s->is_alive()) {
+            s->drain_mmf_on_os_thread();
+        }
+    }
+}
+
 libretro_output_stream::~libretro_output_stream() {
     prepare_release();
     std::lock_guard<std::mutex> guard(g_eng.lock);
@@ -684,11 +802,7 @@ void libretro_audio_driver::service_carry() {}
 void libretro_audio_driver::service_pending_pcm() {}
 
 bool libretro_audio_driver::sfx_needs_symbian_tick() const {
-    return symbian_pump_needed_.load(std::memory_order_acquire);
-}
-
-bool libretro_audio_driver::consume_symbian_pump_request() {
-    return symbian_pump_needed_.exchange(false, std::memory_order_acq_rel);
+    return false;
 }
 
 unsigned libretro_audio_driver::service_interval_hint() {
@@ -705,7 +819,7 @@ void libretro_audio_driver::run_audio_chunk(const std::size_t frames) {
     }
 
     // Snapshot stream list, then pull WITHOUT holding g_eng.lock.
-    // pull() may invoke MMF more_buffer on the main Symbian thread; holding
+    // pull() may invoke MMF more_buffer on the Symbian OS thread; holding
     // g_eng.lock here deadlocks with new_output_stream() on that thread.
     // prepare_release() waits for in_pull_ so snapshot pointers stay valid.
     std::vector<libretro_output_stream *> snapshot;
@@ -737,19 +851,6 @@ void libretro_audio_driver::run_audio_chunk(const std::size_t frames) {
         }
     }
 
-    for (auto *s : snapshot) {
-        if (!s || !s->is_alive() || !s->is_playing()) {
-            continue;
-        }
-        // 16–22 kHz MMF SFX starve when Symbian hasn't refilled yet.
-        const std::size_t low_water =
-            std::max<std::size_t>(s->pull_chunk() * 2U, 64U);
-        if (s->carry_frames_ < low_water) {
-            symbian_pump_needed_.store(true, std::memory_order_release);
-            break;
-        }
-    }
-
     const float master_v =
         static_cast<float>(master_volume()) / 100.0f;
 
@@ -770,10 +871,11 @@ void libretro_audio_driver::run_audio_chunk(const std::size_t frames) {
                 ++playing;
             }
             stream_info += fmt::format(
-                " [{}Hz {}ch ptr={} src={} carry={} peak={} play={}]",
+                " [{}Hz {}ch ptr={} src={} carry={} peak={} play={} push={}]",
                 s->get_sample_rate(), static_cast<unsigned>(s->get_channels()),
                 static_cast<const void *>(s), s->source_tag(),
-                s->carry_frames_, s->carry_peak_abs(), on ? 1 : 0);
+                s->carry_frame_count(), s->carry_peak_abs(), on ? 1 : 0,
+                s->push_feed_enabled() ? 1 : 0);
         }
         LOG_WARN(DRIVER_AUD,
             "[eka2l1-lr-audio] chunk={} active={} total_streams={}{}",

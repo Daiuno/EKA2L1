@@ -16,11 +16,11 @@
 //     blocking on the graphics thread.
 //
 // In libretro the GLES context is owned by the frontend's video thread and
-// is only valid inside retro_run. Symbian's symsys->loop() also runs on that
-// thread (see libretro_host.cpp) with libretro_gl_set_immediate_submit(true)
-// so sync GL ITC calls dispatch inline — no background OS/graphics threads.
+// is only valid inside retro_run. Symbian symsys->loop() runs on a dedicated
+// OS thread (libretro_host.cpp); GL commands queue there and are drained here.
 
 #include "libretro_video.h"
+#include "libretro_host.h"
 #include "libretro_emu_window.h" // libretro_emu_window methods used by sync_swapchain_size_from_geometry
 #include "libretro_internal.h"
 #include "libretro_screen.h"
@@ -210,6 +210,7 @@ void on_context_reset() {
 
         if (st.symsys && st.stage_two_done) {
             register_screen_present_callbacks(st.symsys.get());
+            start_os_thread();
         }
     }
     EKA2L1_LR_TRACE("on_context_reset: leave gl_ready=1");
@@ -218,6 +219,8 @@ void on_context_reset() {
 void on_context_destroy() {
     auto &st = state();
     EKA2L1_LR_TRACE("on_context_destroy: enter");
+
+    stop_os_thread();
 
     {
         std::lock_guard<std::mutex> guard(st.lock);

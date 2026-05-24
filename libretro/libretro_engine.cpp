@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "libretro_engine.h"
+#include "libretro_host.h"
 
 #include "libretro_audio.h"
 #include "libretro_emu_window.h"
@@ -151,6 +152,7 @@ bool engine_stage_one(core_state &st) {
             "[eka2l1-lr] Dynarmic requested but frontend did not report JIT support; using dyncom\n");
     }
     const bool use_jit_backend = options().cpu_backend == 1 && can_query_jit && jit_capable;
+    st.jit_cpu_backend = use_jit_backend;
     cfg.cpu_backend = use_jit_backend ? "dynarmic" : "dyncom";
     cfg.device = options().device_index;
     st.config = &cfg;
@@ -330,10 +332,12 @@ bool engine_stage_two(core_state &st) {
 
     apply_options_to_runtime(st);
     st.stage_two_done = true;
+    start_os_thread();
     return true;
 }
 
 void engine_teardown_extension_session(core_state &st) {
+    stop_os_thread();
     unregister_screen_present_callbacks();
     if (st.symsys) {
         st.symsys->request_exit();

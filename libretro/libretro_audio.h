@@ -39,17 +39,12 @@ public:
     unsigned service_interval_hint();
     void pump();
 
-    // Set by the audio thread when MMF SFX streams need symsys->loop() on the
-    // libretro main thread. retro_run consumes this via consume_symbian_pump_request().
-    bool consume_symbian_pump_request();
-
 private:
     void audio_thread_main();
     void run_audio_chunk(std::size_t frames);
 
     std::thread       audio_thread_;
     std::atomic<bool> audio_running_{false};
-    std::atomic<bool> symbian_pump_needed_{false};
 };
 
 } // namespace eka2l1::libretro
