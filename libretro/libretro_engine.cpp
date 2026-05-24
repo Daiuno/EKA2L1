@@ -31,6 +31,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <sys/stat.h>
 
 extern "C" void eka2l1_lr_log_chunk_adjust(const char *process_name,
     const std::uint32_t process_uid, const std::int32_t handle,
@@ -222,6 +223,16 @@ bool engine_stage_two(core_state &st) {
     st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_SF2, st.config->sf2_bank_path);
     st.audio_driver->resume();
     st.symsys->set_audio_driver(st.audio_driver.get());
+
+    {
+        struct stat sf2_st{};
+        const std::string &sf2 = st.config->sf2_bank_path;
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] MIDI bank sf2=%s exists=%d midi_backend=%s\n",
+            sf2.c_str(),
+            (stat(sf2.c_str(), &sf2_st) == 0) ? 1 : 0,
+            st.config->midi_backend_string.c_str());
+    }
 
     st.sensor_driver = eka2l1::drivers::sensor_driver::instantiate();
     if (st.sensor_driver) {

@@ -21,6 +21,8 @@
 
 #include <drivers/graphics/backend/ogl/graphics_ogl.h>
 
+#include <drivers/graphics/backend/ogl/graphics_ogl.h>
+
 #include <common/log.h>
 #include <common/path.h>
 #include <common/types.h>
@@ -301,6 +303,13 @@ RETRO_API void retro_init(void) {
 
     update_options_from_frontend();
     set_input_descriptors();
+
+    // Symbian audio is pull-based with a jitter buffer; extra frontend latency
+    // absorbs dyncom production variance without audible gaps.
+    if (env_cb) {
+        unsigned min_latency_ms = 128;
+        env_cb(RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY, &min_latency_ms);
+    }
 }
 
 RETRO_API void retro_deinit(void) {
@@ -384,8 +393,6 @@ RETRO_API void retro_run(void) {
     if (st.game_loaded && st.gl_ready && !st.stage_two_done) {
         EKA2L1_LR_TRACE("retro_run #%llu: engine_stage_two", static_cast<unsigned long long>(frame));
         if (engine_stage_two(st)) {
-            // CPU + WServ redraw on a background thread; main thread pumps GLES only.
-            start_os_thread();
             EKA2L1_LR_TRACE("retro_run #%llu: execute_pending_action", static_cast<unsigned long long>(frame));
             execute_pending_action(st);
             EKA2L1_LR_TRACE("retro_run #%llu: execute_pending_action done", static_cast<unsigned long long>(frame));
@@ -396,21 +403,29 @@ RETRO_API void retro_run(void) {
 
     EKA2L1_LR_TRACE("retro_run #%llu: poll_input", static_cast<unsigned long long>(frame));
 
-    // Dyncom runs on a background OS thread that may block on sync GL
-    // commands. Pump the queue early so the interpreter is not stalled until
-    // render_frame() at the end of this retro_run tick.
-    if (st.stage_two_done && options().cpu_backend == 0 && st.graphics_driver) {
-        pump_all_pending_graphics(st);
+    poll_input();
+
+    // Single-thread model: run Symbian on the libretro thread with inline GL
+    // dispatch so sync ITC commands (create_bitmap, etc.) never deadlock.
+    if (st.stage_two_done && st.graphics_driver) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
     }
 
-    poll_input();
+    if (st.stage_two_done && st.symsys) {
+        EKA2L1_LR_TRACE("retro_run #%llu: symbian frame", static_cast<unsigned long long>(frame));
+        run_symbian_frame(st);
+    }
+
+    if (st.stage_two_done && st.audio_driver) {
+        EKA2L1_LR_TRACE("retro_run #%llu: audio pump", static_cast<unsigned long long>(frame));
+        st.audio_driver->pump();
+    }
 
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));
     render_frame();
 
-    EKA2L1_LR_TRACE("retro_run #%llu: audio pump", static_cast<unsigned long long>(frame));
-    if (st.audio_driver) {
-        st.audio_driver->pump();
+    if (st.stage_two_done && st.graphics_driver) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu leave", static_cast<unsigned long long>(frame));

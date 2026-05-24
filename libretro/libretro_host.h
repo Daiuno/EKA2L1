@@ -5,19 +5,17 @@
 
 namespace eka2l1::libretro {
 
-// Libretro: Symbian CPU runs on a background OS thread; GLES is pumped on the
-// libretro main thread inside render_frame(). Never call symsys->loop() on the
-// main thread — sync GL commands (create_bitmap, etc.) block until the pump
-// runs, which only happens after loop() returns → deadlock.
-void tick_symbian_on_main_thread();
+struct core_state;
 
-// Background OS thread running symsys->loop() continuously (dyncom + dynarmic).
+// Run one libretro frame's worth of Symbian scheduler work on the calling
+// thread. GL sync commands execute inline via libretro_gl_set_immediate_submit.
+void run_symbian_frame(core_state &st);
+
+// Kept for API compatibility; libretro runs Symbian on the main thread now.
 void start_os_thread();
 void stop_os_thread();
 
-/** OS thread finished drive_display (redraw submitted); main thread may pump/composite. */
 void notify_os_display_pass_complete();
-/** Pump GLES while waiting for the OS redraw pass; returns lists drained in wait. */
 std::size_t wait_for_os_display_pass();
 
 } // namespace eka2l1::libretro

@@ -16,15 +16,9 @@
 //     blocking on the graphics thread.
 //
 // In libretro the GLES context is owned by the frontend's video thread and
-// is only valid inside `retro_run`/`context_reset`/`context_destroy`. We
-// therefore collapse "graphics thread + UI thread" onto the libretro main
-// thread: every `retro_run` we drain whatever the OS thread has queued and
-// composite the latest screen onto the HW framebuffer.
-//
-// Critically we never wait for the OS thread to finish a redraw, never
-// force a redraw flag from libretro, and never call `glFinish()`. All
-// three of those were per-frame stalls that capped throughput well below
-// 60 FPS on iOS even when the actual ARM emulation had headroom.
+// is only valid inside retro_run. Symbian's symsys->loop() also runs on that
+// thread (see libretro_host.cpp) with libretro_gl_set_immediate_submit(true)
+// so sync GL ITC calls dispatch inline — no background OS/graphics threads.
 
 #include "libretro_video.h"
 #include "libretro_emu_window.h" // libretro_emu_window methods used by sync_swapchain_size_from_geometry
