@@ -134,28 +134,6 @@ parsed_path parse_content_path(const std::string &path) {
     return out;
 }
 
-// Walk the registered apps and return the first one matching `package_uid`
-// (because installing a sis often registers the binary under a different
-// UID than the package UID). Returns 0 if none was found.
-std::uint32_t find_app_uid_after_install(core_state &st, std::uint32_t /*pkg_uid*/) {
-    // Heuristic: pick the newest user-app (non-system, drive != Z). Real
-    // mapping from package -> app would require parsing the sis registry;
-    // the package object's UID doesn't cleanly identify the app entry.
-    auto *kern = st.symsys ? st.symsys->get_kernel_system() : nullptr;
-    if (!kern) return 0;
-    auto *alserv = reinterpret_cast<eka2l1::applist_server *>(
-        kern->get_by_name<eka2l1::service::server>(
-            eka2l1::get_app_list_server_name_by_epocver(kern->get_epoc_version())));
-    if (!alserv) return 0;
-    std::uint32_t best = 0;
-    for (auto &reg : alserv->get_registerations()) {
-        if (reg.caps.is_hidden) continue;
-        if (reg.land_drive == ::drive_z) continue;
-        best = reg.mandatory_info.uid;  // latest scan wins
-    }
-    return best;
-}
-
 // Replays the deferred action recorded by retro_load_game. Returns true if
 // the boot continues normally (i.e. don't tear down on failure); the actual
 // "did we launch a game?" is reflected in st.target_app_uid.
@@ -183,14 +161,15 @@ void execute_pending_action(core_state &st) {
         }
         case core_state::pending_action::install_pkg:
         case core_state::pending_action::autoexec_path: {
-            const auto rc = retro_eka2l1_install_app(st.launch_arg.c_str());
+            retro_eka2l1_install_game_result install_result{};
+            const auto rc = retro_eka2l1_install_game(st.launch_arg.c_str(), &install_result);
             if (rc != RETRO_EKA2L1_INSTALL_OK) {
                 EKA2L1_LR_LOG(RETRO_LOG_ERROR,
-                    "[eka2l1-lr] install_app failed (%d) for %s\n",
+                    "[eka2l1-lr] install_game failed (%d) for %s\n",
                     rc, st.launch_arg.c_str());
                 break;
             }
-            const std::uint32_t uid = find_app_uid_after_install(st, 0);
+            const std::uint32_t uid = install_result.app.uid;
             if (uid && launch_app_in_session(uid)) {
                 st.target_app_uid = uid;
                 EKA2L1_LR_LOG(RETRO_LOG_INFO,
@@ -204,10 +183,11 @@ void execute_pending_action(core_state &st) {
             break;
         }
         case core_state::pending_action::install_ngage: {
-            const auto rc = retro_eka2l1_install_ngage_game(st.launch_arg.c_str());
+            retro_eka2l1_install_game_result install_result{};
+            const auto rc = retro_eka2l1_install_game(st.launch_arg.c_str(), &install_result);
             if (rc != RETRO_EKA2L1_INSTALL_OK) {
                 EKA2L1_LR_LOG(RETRO_LOG_ERROR,
-                    "[eka2l1-lr] install_ngage_game failed (%d) for %s\n",
+                    "[eka2l1-lr] install_game failed (%d) for %s\n",
                     rc, st.launch_arg.c_str());
             }
             // N-Gage cards still need a manual app UID to launch; defer.
@@ -322,6 +302,7 @@ RETRO_API void retro_deinit(void) {
     st.app_settings.reset();
     st.graphics_driver.reset();
     st.game_loaded     = false;
+    st.stage_one_started = false;
     st.stage_two_done  = false;
     st.gl_ready        = false;
     st.first_frame     = true;
@@ -478,6 +459,7 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game) {
         st.app_settings.reset();
         st.symsys.reset();
         st.config = nullptr;
+        st.stage_one_started = false;
         return false;
     }
 
@@ -506,7 +488,7 @@ RETRO_API void retro_unload_game(void) {
     stop_os_thread();
     std::lock_guard<std::mutex> guard(st.lock);
     if (st.symsys) {
-        st.symsys->request_exit();
+        engine_request_exit_if_started(st);
         st.symsys->set_graphics_driver(nullptr);
         st.symsys->set_audio_driver(nullptr);
     }
@@ -521,6 +503,7 @@ RETRO_API void retro_unload_game(void) {
     st.graphics_driver.reset();
     st.config = nullptr;
     st.game_loaded = false;
+    st.stage_one_started = false;
     st.stage_two_done = false;
     st.gl_ready = false;
     st.first_frame = true;

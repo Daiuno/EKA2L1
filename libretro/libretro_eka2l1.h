@@ -27,7 +27,7 @@
  *
  *   Typical flow:
  *     retro_init();
- *     retro_eka2l1_get_apps(&n);          // auto-bootstraps, then shuts down
+ *     retro_eka2l1_get_games(0, RETRO_EKA2L1_APP_KIND_USER, &n);
  *     retro_load_game("uid:0x12345678");   // or uid://0x12345678
  *
  *   3. `retro_load_game(path)` either:
@@ -75,7 +75,7 @@ extern "C" {
  * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
  * returned integer.
  */
-#define RETRO_EKA2L1_EXTENSION_VERSION 1
+#define RETRO_EKA2L1_EXTENSION_VERSION 10
 
 LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
 
@@ -115,6 +115,13 @@ LIBRETRO_EKA2L1_API const char *retro_eka2l1_get_storage_dir(void);
  *
  * The `epoc_version` field is the raw `eka2l1::epocver` enum value, useful
  * for the frontend to filter compatible games (e.g. S60v1 vs S60v5 etc.).
+ *
+ * `symbian_os_major` / `symbian_os_minor` — Symbian OS release (e.g. 6.0, 7.0,
+ * 9.3, 9.4). Derived from `epoc_version`; 0 means unknown for that component.
+ *
+ * `symbian_platform` — human-readable UI platform name (e.g. "S60v1",
+ * "S60v3 FP2", "S^3", "Belle"). UTF-8, owned by the core until the next call
+ * to the same device-list helper.
  */
 typedef struct retro_eka2l1_device_entry {
     uint32_t index;          /* position inside device_manager */
@@ -123,6 +130,13 @@ typedef struct retro_eka2l1_device_entry {
     const char *firmware_code; /* e.g. "RM-356", "RM-237" */
     const char *manufacturer;  /* e.g. "Nokia" */
     const char *model;         /* human-readable model name */
+    uint8_t symbian_os_major;  /* e.g. 6, 7, 9, 10 */
+    uint8_t symbian_os_minor;  /* e.g. 0, 3, 4, 5 */
+    const char *symbian_platform; /* e.g. "S60v3 FP2", "S^3" */
+    /* Primary screen mode 1 from firmware wsini.ini (SCR_WIDTH1/SCR_HEIGHT1).
+     * Falls back to 176x208 (or 640x200 on S80) when wsini is missing. */
+    uint32_t screen_width;
+    uint32_t screen_height;
 } retro_eka2l1_device_entry;
 
 /* Fills `*out_count` with the number of devices and returns a pointer to an
@@ -140,47 +154,85 @@ LIBRETRO_EKA2L1_API uint32_t retro_eka2l1_get_current_device(void);
 LIBRETRO_EKA2L1_API bool retro_eka2l1_set_current_device(uint32_t index, bool permanent);
 
 /* Re-walks `<storage>/drives/z/` to pick up new devices (e.g. just installed
- * via `retro_eka2l1_install_rom`).
+ * via `retro_eka2l1_install_rom_ex`).
  */
 LIBRETRO_EKA2L1_API void retro_eka2l1_rescan_devices(void);
 
 /* ===========================================================================
  * Apps (launchable applications from the AppList server)
  * ===========================================================================
- * Mirrors `applist_server::get_registerations()` + the Android
- * `launcher::get_apps()` filter (hidden flag, system-app filter).
- *
  * `drive_letter` is the lowercase drive letter on which the app is
  * resident (c/d/e/z/...). `is_system_app == true` for `Z:` apps below the
  * 0x10300000 UID watermark — handy for hiding firmware shells.
+ *
+ * `app_path` is the Symbian executable path (e.g. `e:\\system\\apps\\foo\\foo.app`).
+ *
+ * `icon_file` / `icon_file_size` — PNG image bytes (RGBA, premultiplied-free PNG)
+ * decoded from the app's Symbian icon (.mbm / .mif / embedded bitmap). Pass directly
+ * to `+[UIImage imageWithData:]` on iOS. NULL / 0 when no icon or decode failed.
+ * Memory is owned by the core until the next list helper call.
  */
 typedef struct retro_eka2l1_app_entry {
     uint32_t uid;
     const char *short_caption; /* UTF-8, may be empty */
     const char *long_caption;  /* UTF-8 */
+    const char *app_path;      /* UTF-8 Symbian path to .app/.exe */
+    void       *icon_file;     /* PNG bytes (see above) */
+    size_t      icon_file_size;
     char drive_letter;
     bool is_system_app;
     bool is_hidden;            /* `caps.is_hidden`, surfaced for completeness */
+    bool is_user_installed;    /* true when backed by a removable package entry */
 } retro_eka2l1_app_entry;
 
-LIBRETRO_EKA2L1_API const retro_eka2l1_app_entry *
-retro_eka2l1_get_apps(uint32_t *out_count);
+typedef struct retro_eka2l1_install_game_package {
+    uint32_t uid;
+    int32_t index;
+    const char *package_name;
+    const char *vendor_name;
+} retro_eka2l1_install_game_package;
 
 /* ===========================================================================
- * Packages (installed user .sis / .n-gage packages)
+ * Games (AppList + optional user package metadata)
  * ===========================================================================
- * Mirrors `manager::packages` enumeration (only removable user packages).
- * Use this for "Manage installed games" UI, not for the launcher.
+ * App kinds (bitmask — combine with `|`):
+ *
+ *   RETRO_EKA2L1_APP_KIND_SYSTEM   — Z: ROM shell entries with UID < 0x10300000
+ *   RETRO_EKA2L1_APP_KIND_FIRMWARE — AppList apps shipped with firmware (no user
+ *                                    removable package registered for the UID)
+ *   RETRO_EKA2L1_APP_KIND_USER     — apps backed by at least one removable package
+ *                                    (.sis / .n-gage user installs)
+ *
+ * Pass `0` or `RETRO_EKA2L1_APP_KIND_USER` alone for the legacy behaviour
+ * (user-installed games only). Use `RETRO_EKA2L1_APP_KIND_ALL` for every kind.
+ *
+ * Each returned entry is keyed by UID. When a UID matches multiple requested
+ * kinds (e.g. user + firmware), user package metadata wins and
+ * `is_user_installed` is true.
+ *
+ * `packages` is only populated for user-installed UIDs (removable entries).
+ * `app` metadata is resolved from AppList on `device_index`, then any other
+ * installed firmware. Package names are only used when there is no AppList
+ * registration for that UID.
+ *
+ * `is_system_app` / `is_user_installed` on `app` reflect the AppList entry;
+ * user-installed UIDs always have `is_user_installed == true`.
  */
-typedef struct retro_eka2l1_package_entry {
-    uint32_t uid;
-    int32_t index;             /* augmentation index */
-    const char *package_name;  /* UTF-8 */
-    const char *vendor_name;   /* UTF-8 */
-} retro_eka2l1_package_entry;
+enum retro_eka2l1_app_kind {
+    RETRO_EKA2L1_APP_KIND_SYSTEM   = 1u << 0,
+    RETRO_EKA2L1_APP_KIND_FIRMWARE = 1u << 1,
+    RETRO_EKA2L1_APP_KIND_USER     = 1u << 2,
+    RETRO_EKA2L1_APP_KIND_ALL      = 0xFFFFFFFFu,
+};
 
-LIBRETRO_EKA2L1_API const retro_eka2l1_package_entry *
-retro_eka2l1_get_packages(uint32_t *out_count);
+typedef struct retro_eka2l1_game_entry {
+    retro_eka2l1_app_entry app;
+    const retro_eka2l1_install_game_package *packages;
+    uint32_t package_count;
+} retro_eka2l1_game_entry;
+
+LIBRETRO_EKA2L1_API const retro_eka2l1_game_entry *
+retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_count);
 
 LIBRETRO_EKA2L1_API bool retro_eka2l1_uninstall_package(uint32_t uid, int32_t index);
 
@@ -220,32 +272,46 @@ enum retro_eka2l1_install_error {
  */
 LIBRETRO_EKA2L1_API bool retro_eka2l1_rom_needs_rpkg(const char *rom_path);
 
-/* Installs a Symbian firmware. The semantics follow the Android launcher:
- *
- *   - If `rom_path` is a self-contained image (S60v1, S60v2, S60v5 .vpl,
- *     Belle .fpsx) → pass it as `rom_path` and leave `rpkg_path = NULL`.
- *     We invoke `eka2l1::install_firmware(...)`.
- *
- *   - If `rom_path` is a raw `SYM.ROM` from a phone dump (S60v3 FP1/FP2)
- *     `retro_eka2l1_rom_needs_rpkg(rom_path)` will return true. The frontend
- *     must then pass an RPKG file via `rpkg_path`; the core calls
- *     `eka2l1::loader::install_rpkg(rpkg_path)` and then drops the ROM under
- *     `<storage>/roms/<firmware_code>/SYM.ROM`.
- *
- *   - If `rom_path` is NULL and `rpkg_path` is set → install just the RPKG
- *     (uncommon, but exposed for symmetry with the Android dialog).
+/* String / PNG pointers in the install out-structs are owned by the core until
+ * the next call to the SAME helper (or `retro_deinit`). Copy anything you keep.
  */
-LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
-retro_eka2l1_install_rom(const char *rom_path, const char *rpkg_path);
+typedef struct retro_eka2l1_install_device_result {
+    enum retro_eka2l1_install_error error;
+    retro_eka2l1_device_entry device; /* meaningful when error == OK */
+} retro_eka2l1_install_device_result;
 
-/* Install a .sis / .sisx user package onto the configured install drive
- * (E: on regular phones, D: on S80). */
-LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
-retro_eka2l1_install_app(const char *sis_path);
+typedef struct retro_eka2l1_install_game_result {
+    enum retro_eka2l1_install_error error;
+    retro_eka2l1_app_entry app; /* meaningful when error == OK */
+    const retro_eka2l1_install_game_package *packages;
+    uint32_t package_count;
+} retro_eka2l1_install_game_result;
 
-/* Install an N-Gage 2.0 game card (folder containing the extracted card). */
+/* Installs a Symbian firmware. Semantics follow the Android launcher:
+ *
+ *   - `.vpl` package (S60v1/v2/v5, Belle): pass the `.vpl` path as `rom_path`,
+ *     leave `rpkg_path = NULL` → uses `install_firmware`.
+ *   - Self-contained `SYM.ROM` (S60v1/v2, `retro_eka2l1_rom_needs_rpkg` false):
+ *     pass the ROM as `rom_path`, leave `rpkg_path = NULL` → uses `install_rom`.
+ *   - Raw `SYM.ROM` dump (S60v3 FP1/FP2): when `retro_eka2l1_rom_needs_rpkg`
+ *     returns true, also pass an RPKG via `rpkg_path`.
+ *   - `rom_path = NULL`, `rpkg_path` set: install RPKG only.
+ *
+ * On success fills `out->device`. `out` may be NULL (error code only). */
 LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
-retro_eka2l1_install_ngage_game(const char *folder_path);
+retro_eka2l1_install_rom_ex(const char *rom_path, const char *rpkg_path,
+                           retro_eka2l1_install_device_result *out);
+
+/* Auto-detect install target:
+ *   - directory → N-Gage 2.0 game card folder
+ *   - .sis / .sisx / .n-gage / .nge / .app file → user package (.sis on E:, S80 on D:)
+ * On success fills `out->packages` with newly-added removable packages. `out->app`
+ * is filled from AppList when the game is visible on the active (or another installed)
+ * firmware; otherwise a stub entry (uid + package name) is returned so the frontend
+ * can show the install result before switching device.
+ * `out` may be NULL (error code only). */
+LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
+retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *out);
 
 /* ===========================================================================
  * App-launch helpers

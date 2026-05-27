@@ -8,16 +8,24 @@
 namespace eka2l1::libretro {
 
 // Stage one: config + system + mount C/D/E + kernel startup.
-bool engine_stage_one(core_state &st);
+// When `allow_empty_devices` is true (extension-only bootstrap), a missing
+// devices.yml is not fatal — symsys is left up without startup/mount so
+// retro_eka2l1_install_rom_ex can populate firmware on first use.
+bool engine_stage_one(core_state &st, bool allow_empty_devices = false);
 
 // Publish LuaJIT FFI symbols before any compat scripts load (iOS libretro).
 void prepare_scripting_ffi();
 
-// Stage two: mount Z:, audio/sensor stubs, package registries (no GL required).
-bool engine_stage_two(core_state &st);
+// Stage two: mount Z:, package registries, optional runtime threads.
+// When `extension_only` is true (ManicEmu management APIs), skip audio/OS
+// threads so dylib_close can unload the framework for RetroArch.
+bool engine_stage_two(core_state &st, bool extension_only = false);
 
 // Tear down an extension-owned session (not used when game_loaded is true).
 void engine_teardown_extension_session(core_state &st);
+
+// request_exit() requires startup(); no-op when stage one stopped early.
+void engine_request_exit_if_started(core_state &st);
 
 enum extension_engine_need : std::uint32_t {
     ENGINE_NEED_NONE       = 0,

@@ -19,12 +19,18 @@
  */
 #pragma once
 
-#include <spdlog/spdlog.h>
-
 #include <common/configure.h>
 
+#include <cassert>
 #include <memory>
 #include <string>
+
+// fmt remains a project dependency when logging is off; many TUs used to pull
+// <fmt/format.h> transitively via spdlog through this header.
+#include <fmt/format.h>
+
+#ifndef DISABLE_LOGGING
+#include <spdlog/spdlog.h>
 
 template<typename T>
 struct fmt::formatter<T, std::enable_if_t<std::is_enum_v<std::decay_t<T>>, char> >
@@ -34,6 +40,7 @@ struct fmt::formatter<T, std::enable_if_t<std::is_enum_v<std::decay_t<T>>, char>
         return ::fmt::formatter<std::underlying_type_t<T>>::format(fmt::underlying(data), ctx);
     }
 };
+#endif
 
 namespace eka2l1 {
     extern bool already_setup;
@@ -47,6 +54,7 @@ namespace eka2l1 {
 
     const char *log_class_to_string(const log_class cls);
 
+#ifndef DISABLE_LOGGING
     class log_filterings {
     private:
         spdlog::level::level_enum levels_[LOG_CLASS_COUNT];
@@ -59,6 +67,7 @@ namespace eka2l1 {
         void reset_all(const spdlog::level::level_enum level);
         void parse_filter_string(const std::string &filtering_str);
     };
+#endif
 
     class base_logger {
     public:
@@ -68,23 +77,20 @@ namespace eka2l1 {
 
     /*! \brief Contains function to setup logging. */
     namespace log {
+#ifndef DISABLE_LOGGING
         extern std::shared_ptr<spdlog::logger> spd_logger;
         extern std::unique_ptr<log_filterings> filterings;
+#endif
 
-        /**
-         * \brief Set up the logging.
-         * \param extra_logger The extra logger you want to provide to the emulator.
-		*/
         void setup_log(std::shared_ptr<base_logger> extra_logger);
         void toggle_console();
         bool is_console_enabled();
 
 #if defined(EKA2L1_LIBRETRO)
-        // Forward spdlog output to the libretro frontend and optional file.
-        // level uses retro_log_level values (0=debug .. 3=error).
         using libretro_log_sink_fn = void (*)(int level, const char *msg);
         void attach_libretro_log_sink(libretro_log_sink_fn fn,
                                       const char *file_dir = nullptr);
+        void shutdown_log();
 #endif
     }
 }

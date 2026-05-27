@@ -128,22 +128,21 @@ namespace eka2l1 {
             stream.write(data.data(), data.size());
         }
 
-        bool ss_interpreter::extract_file(const std::string &path, const uint32_t idx, uint16_t crr_blck_idx) {
-            std::string rp = eka2l1::file_directory(path);
-            common::create_directories(rp);
+        bool ss_interpreter::extract_file(const std::u16string &virt_path, const uint32_t idx, uint16_t crr_blck_idx) {
+            const std::u16string parent = eka2l1::file_directory(virt_path);
+            io->create_directories(parent);
 
-            // Delete the file, starts over
-            if (common::is_system_case_insensitive() && common::exists(path)) {
-                if (!common::remove(path)) {
-                    LOG_WARN(PACKAGE, "Unable to remove {} to extract new file", path);
-                }
+            if (common::is_system_case_insensitive() && io->exist(virt_path)) {
+                io->delete_entry(virt_path);
             }
 
             sis_data_unit *data_unit = reinterpret_cast<sis_data_unit *>(install_data->data_units.fields[crr_blck_idx].get());
 
             if (data_unit->data_unit.fields.empty()) {
-                // Stub sis without file data
-                return true;
+                LOG_ERROR(PACKAGE,
+                    "SIS payload block {} is empty — cannot extract {}",
+                    crr_blck_idx, common::ucs2_to_utf8(virt_path));
+                return false;
             }
 
             sis_file_data *data = reinterpret_cast<sis_file_data *>(data_unit->data_unit.fields[idx].get());
@@ -173,68 +172,85 @@ namespace eka2l1 {
             std::uint32_t total_inflated_size = 0;
             bool cancel_requested = false;
 
-            {
-                common::wo_std_file_stream std_fstream(path, true);
+            symfile out = io->open_file(virt_path, WRITE_MODE | BIN_MODE);
+            if (!out) {
+                LOG_ERROR(PACKAGE, "Failed to open {} for SIS extraction",
+                    common::ucs2_to_utf8(virt_path));
+                return false;
+            }
 
-                while (left > 0) {
-                    if (cancel_cb && cancel_cb()) {
-                        cancel_requested = true;
-                        break;
-                    }
+            LOG_INFO(PACKAGE, "Write to: {}", common::ucs2_to_utf8(virt_path));
 
-                    std::fill(temp_chunk.begin(), temp_chunk.end(), 0);
-                    int grab = static_cast<int>(left < CHUNK_SIZE ? left : CHUNK_SIZE);
+            while (left > 0) {
+                if (cancel_cb && cancel_cb()) {
+                    cancel_requested = true;
+                    break;
+                }
 
-                    data_stream->read(&temp_chunk[0], grab);
+                std::fill(temp_chunk.begin(), temp_chunk.end(), 0);
+                int grab = static_cast<int>(left < CHUNK_SIZE ? left : CHUNK_SIZE);
 
-                    if (!data_stream->valid()) {
-                        LOG_ERROR(PACKAGE, "Stream fail, skipping this file, should report to developers.");
-                        return false;
-                    }
+                data_stream->read(&temp_chunk[0], grab);
 
-                    if (compressed.algorithm == sis_compressed_algorithm::deflated) {
-                        uint32_t inflated_size = 0;
-
-                        auto res = flate::inflate_data(&stream, temp_chunk.data(), temp_inflated_chunk.data(), grab, &inflated_size);
-
-                        if (!res) {
-                            LOG_ERROR(PACKAGE, "Decompress failed! Report to developers");
-                            return false;
-                        }
-
-                        std_fstream.write(temp_inflated_chunk.data(), inflated_size);
-
-                        total_inflated_size += inflated_size;
-                        extract_target_decomped_size += inflated_size;
-                    } else {
-                        std_fstream.write(temp_chunk.data(), grab);
-                        extract_target_decomped_size += grab;
-                    }
-
-                    left -= grab;
-
-                    if (progress_changed_cb) {
-                        if (extract_target_accumulated_size != 0) {
-                            progress_changed_cb(extract_target_decomped_size, extract_target_accumulated_size);
-                        } else {
-                            progress_changed_cb(100, 100);
-                        }
-                    }
+                if (!data_stream->valid()) {
+                    LOG_ERROR(PACKAGE, "Stream fail, skipping this file, should report to developers.");
+                    out->close();
+                    return false;
                 }
 
                 if (compressed.algorithm == sis_compressed_algorithm::deflated) {
-                    if (!cancel_requested && (total_inflated_size != compressed.uncompressed_size)) {
-                        LOG_ERROR(PACKAGE, "Sanity check failed: Total inflated size not equal to specified uncompress size "
-                                           "in SISCompressed ({} vs {})!",
-                            total_inflated_size, compressed.uncompressed_size);
+                    uint32_t inflated_size = 0;
+
+                    auto res = flate::inflate_data(&stream, temp_chunk.data(), temp_inflated_chunk.data(), grab, &inflated_size);
+
+                    if (!res) {
+                        LOG_ERROR(PACKAGE, "Decompress failed! Report to developers");
+                        out->close();
+                        return false;
                     }
 
-                    inflateEnd(&stream);
+                    if (out->write_file(temp_inflated_chunk.data(), inflated_size, 1) != inflated_size) {
+                        LOG_ERROR(PACKAGE, "Short write extracting {}", common::ucs2_to_utf8(virt_path));
+                        out->close();
+                        return false;
+                    }
+
+                    total_inflated_size += inflated_size;
+                    extract_target_decomped_size += inflated_size;
+                } else {
+                    if (out->write_file(temp_chunk.data(), static_cast<std::uint32_t>(grab), 1) != static_cast<std::uint32_t>(grab)) {
+                        LOG_ERROR(PACKAGE, "Short write extracting {}", common::ucs2_to_utf8(virt_path));
+                        out->close();
+                        return false;
+                    }
+                    extract_target_decomped_size += grab;
+                }
+
+                left -= grab;
+
+                if (progress_changed_cb) {
+                    if (extract_target_accumulated_size != 0) {
+                        progress_changed_cb(extract_target_decomped_size, extract_target_accumulated_size);
+                    } else {
+                        progress_changed_cb(100, 100);
+                    }
                 }
             }
 
+            if (compressed.algorithm == sis_compressed_algorithm::deflated) {
+                if (!cancel_requested && (total_inflated_size != compressed.uncompressed_size)) {
+                    LOG_ERROR(PACKAGE, "Sanity check failed: Total inflated size not equal to specified uncompress size "
+                                       "in SISCompressed ({} vs {})!",
+                        total_inflated_size, compressed.uncompressed_size);
+                }
+
+                inflateEnd(&stream);
+            }
+
+            out->close();
+
             if (cancel_requested) {
-                common::remove(path);
+                io->delete_entry(virt_path);
                 return false;
             }
 
@@ -539,12 +555,10 @@ namespace eka2l1 {
             // Process file
             for (auto &wrap_file : install_block.files.fields) {
                 sis_file_des *file = reinterpret_cast<sis_file_des *>(wrap_file.get());
-                std::string raw_path = "";
                 std::string install_path = "";
 
                 if (file->target.unicode_string.length() > 0) {
                     install_path = get_install_path(file->target.unicode_string, install_drive);
-                    raw_path = common::ucs2_to_utf8(*(io->get_raw_path(common::utf8_to_ucs2(install_path))));
                 }
 
                 switch (file->op) {
@@ -600,16 +614,9 @@ namespace eka2l1 {
                             break;
                         }
 
-                        bool lowered = false;
-
-                        if (common::is_platform_case_sensitive()) {
-                            raw_path = common::lowercase_string(raw_path);
-                            lowered = true;
-                        }
-
                         if (!install_data->data_units.fields.empty()) {
                             extract_target_info info;
-                            info.file_path_ = raw_path;
+                            info.virt_path_ = common::utf8_to_ucs2(install_path);
                             info.data_unit_block_index_ = file->idx;
                             info.data_unit_index_ = crr_blck_idx;
 
@@ -617,14 +624,25 @@ namespace eka2l1 {
                             extract_target_accumulated_size += file->uncompressed_len;
                         }
 
-                        if (!lowered) {
-                            raw_path = common::lowercase_string(raw_path);
-                        }
-
-                        if (FOUND_STR(raw_path.find(".sis")) || FOUND_STR(raw_path.find(".sisx"))) {
-                            if (!install_data->data_units.fields.empty() && (loader::identify_sis_type(raw_path).has_value())) {
-                                LOG_INFO(PACKAGE, "Detected an SmartInstaller SIS, path at: {}", raw_path);
-                                gathered_sis_paths.push_back(common::utf8_to_ucs2(raw_path));
+                        {
+                            const std::string install_path_lower =
+                                common::lowercase_string(install_path);
+                            if (FOUND_STR(install_path_lower.find(".sis")) ||
+                                FOUND_STR(install_path_lower.find(".sisx"))) {
+                                if (!install_data->data_units.fields.empty() &&
+                                    loader::identify_sis_type(install_path_lower).has_value()) {
+                                    const std::u16string virt = common::utf8_to_ucs2(install_path);
+                                    const auto host_path = io->get_raw_path(virt);
+                                    if (host_path.has_value()) {
+                                        LOG_INFO(PACKAGE, "Detected an SmartInstaller SIS, path at: {}",
+                                            common::ucs2_to_utf8(*host_path));
+                                        gathered_sis_paths.push_back(*host_path);
+                                    } else {
+                                        LOG_WARN(PACKAGE,
+                                            "SmartInstaller SIS at {} has no host path mapping",
+                                            install_path);
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -688,10 +706,6 @@ namespace eka2l1 {
         }
 
         std::unique_ptr<sis_registry_tree> ss_interpreter::interpret(progress_changed_callback cb, cancel_requested_callback ccb) {
-            if (install_data->data_units.fields.empty()) {
-                LOG_INFO(PACKAGE, "Interpreting a stub SIS");
-            }
-
             std::unique_ptr<sis_registry_tree> trees = std::make_unique<sis_registry_tree>();
 
             gathered_sis_paths.clear();
@@ -708,15 +722,30 @@ namespace eka2l1 {
             }
 
             if (extract_targets.empty()) {
-                if (cb)
+                const std::size_t install_ops =
+                    main_controller ? main_controller->install_block.files.fields.size() : 0;
+                if (install_ops != 0) {
+                    LOG_ERROR(PACKAGE,
+                        "SIS lists {} install file(s) but no payload was queued for extraction "
+                        "(data_units={})",
+                        install_ops, install_data->data_units.fields.size());
+                } else if (install_data->data_units.fields.empty()) {
+                    LOG_INFO(PACKAGE, "Interpreting a stub SIS");
+                }
+
+                if (cb) {
                     cb(1, 1);
+                }
             } else {
+                LOG_INFO(PACKAGE, "Extracting {} file(s) to drive {}",
+                    extract_targets.size(), static_cast<char>(drive_to_char16(install_drive)));
+
                 std::size_t n = 0;
                 bool cancel_requested = false;
 
                 for (; n < extract_targets.size(); n++) {
                     extract_target_info &target = extract_targets[n];
-                    if (!extract_file(target.file_path_, target.data_unit_block_index_, target.data_unit_index_)) {
+                    if (!extract_file(target.virt_path_, target.data_unit_block_index_, target.data_unit_index_)) {
                         cancel_requested = true;
                         break;
                     }
@@ -724,7 +753,7 @@ namespace eka2l1 {
 
                 if (cancel_requested) {
                     for (std::size_t i = 0; i < n; i++) {
-                        common::remove(extract_targets[i].file_path_);
+                        io->delete_entry(extract_targets[i].virt_path_);
                     }
 
                     return nullptr;

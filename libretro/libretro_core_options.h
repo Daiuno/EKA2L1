@@ -20,6 +20,35 @@ static struct retro_core_option_v2_category option_cats_us[] = {
     {NULL, NULL, NULL},
 };
 
+#define EKA2L1_DEVICE_OPTION_ENTRY(n) { #n, "Device #" #n },
+
+#define EKA2L1_DEVICE_OPTION_ENTRIES \
+    EKA2L1_DEVICE_OPTION_ENTRY(0)  EKA2L1_DEVICE_OPTION_ENTRY(1)  \
+    EKA2L1_DEVICE_OPTION_ENTRY(2)  EKA2L1_DEVICE_OPTION_ENTRY(3)  \
+    EKA2L1_DEVICE_OPTION_ENTRY(4)  EKA2L1_DEVICE_OPTION_ENTRY(5)  \
+    EKA2L1_DEVICE_OPTION_ENTRY(6)  EKA2L1_DEVICE_OPTION_ENTRY(7)  \
+    EKA2L1_DEVICE_OPTION_ENTRY(8)  EKA2L1_DEVICE_OPTION_ENTRY(9)  \
+    EKA2L1_DEVICE_OPTION_ENTRY(10) EKA2L1_DEVICE_OPTION_ENTRY(11) \
+    EKA2L1_DEVICE_OPTION_ENTRY(12) EKA2L1_DEVICE_OPTION_ENTRY(13) \
+    EKA2L1_DEVICE_OPTION_ENTRY(14) EKA2L1_DEVICE_OPTION_ENTRY(15) \
+    EKA2L1_DEVICE_OPTION_ENTRY(16) EKA2L1_DEVICE_OPTION_ENTRY(17) \
+    EKA2L1_DEVICE_OPTION_ENTRY(18) EKA2L1_DEVICE_OPTION_ENTRY(19) \
+    EKA2L1_DEVICE_OPTION_ENTRY(20) EKA2L1_DEVICE_OPTION_ENTRY(21) \
+    EKA2L1_DEVICE_OPTION_ENTRY(22) EKA2L1_DEVICE_OPTION_ENTRY(23) \
+    EKA2L1_DEVICE_OPTION_ENTRY(24) EKA2L1_DEVICE_OPTION_ENTRY(25) \
+    EKA2L1_DEVICE_OPTION_ENTRY(26) EKA2L1_DEVICE_OPTION_ENTRY(27) \
+    EKA2L1_DEVICE_OPTION_ENTRY(28) EKA2L1_DEVICE_OPTION_ENTRY(29) \
+    EKA2L1_DEVICE_OPTION_ENTRY(30) EKA2L1_DEVICE_OPTION_ENTRY(31) \
+    EKA2L1_DEVICE_OPTION_ENTRY(32) EKA2L1_DEVICE_OPTION_ENTRY(33) \
+    EKA2L1_DEVICE_OPTION_ENTRY(34) EKA2L1_DEVICE_OPTION_ENTRY(35) \
+    EKA2L1_DEVICE_OPTION_ENTRY(36) EKA2L1_DEVICE_OPTION_ENTRY(37) \
+    EKA2L1_DEVICE_OPTION_ENTRY(38) EKA2L1_DEVICE_OPTION_ENTRY(39) \
+    EKA2L1_DEVICE_OPTION_ENTRY(40) EKA2L1_DEVICE_OPTION_ENTRY(41) \
+    EKA2L1_DEVICE_OPTION_ENTRY(42) EKA2L1_DEVICE_OPTION_ENTRY(43) \
+    EKA2L1_DEVICE_OPTION_ENTRY(44) EKA2L1_DEVICE_OPTION_ENTRY(45) \
+    EKA2L1_DEVICE_OPTION_ENTRY(46) EKA2L1_DEVICE_OPTION_ENTRY(47) \
+    EKA2L1_DEVICE_OPTION_ENTRY(48) EKA2L1_DEVICE_OPTION_ENTRY(49)
+
 static struct retro_core_option_v2_definition option_defs_us[] = {
     {
         "eka2l1_cpu_backend",
@@ -41,15 +70,12 @@ static struct retro_core_option_v2_definition option_defs_us[] = {
         "eka2l1_device_index",
         "Symbian Device",
         "Symbian Device",
-        "Which installed device firmware to boot. Use the standalone build to "
-        "install firmwares first; this option just picks among them by index.",
+        "Which installed device firmware to boot (index 0–49). Install "
+        "firmwares first via the standalone build or retro_eka2l1_install_rom_ex.",
         NULL,
         "system",
         {
-            {"0", "Device #0"},
-            {"1", "Device #1"},
-            {"2", "Device #2"},
-            {"3", "Device #3"},
+            EKA2L1_DEVICE_OPTION_ENTRIES
             {NULL, NULL},
         },
         "0",

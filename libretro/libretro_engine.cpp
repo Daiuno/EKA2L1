@@ -115,7 +115,7 @@ eka2l1::config::state &extension_config_storage() {
     return cfg_singleton();
 }
 
-bool engine_stage_one(core_state &st) {
+bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
     eka2l1::log::setup_log(nullptr);
     eka2l1::log::attach_libretro_log_sink(forward_core_log_to_frontend,
                                           st.system_dir.empty()
@@ -144,9 +144,13 @@ bool engine_stage_one(core_state &st) {
             "[eka2l1-lr] core log file: %s/EKA2L1.log (spdlog + libretro log)\n",
             st.system_dir.c_str());
     }
+
     bool jit_capable = false;
     const bool can_query_jit = env_cb &&
         env_cb(RETRO_ENVIRONMENT_GET_JIT_CAPABLE, &jit_capable);
+    if (env_cb) {
+        update_options_from_frontend();
+    }
     if (options().cpu_backend == 1 && (!can_query_jit || !jit_capable)) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
             "[eka2l1-lr] Dynarmic requested but frontend did not report JIT support; using dyncom\n");
@@ -154,7 +158,12 @@ bool engine_stage_one(core_state &st) {
     const bool use_jit_backend = options().cpu_backend == 1 && can_query_jit && jit_capable;
     st.jit_cpu_backend = use_jit_backend;
     cfg.cpu_backend = use_jit_backend ? "dynarmic" : "dyncom";
-    cfg.device = options().device_index;
+    if (env_cb) {
+        cfg.device = options().device_index;
+    }
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] active device index: %u (from %s)\n",
+        cfg.device, env_cb ? "core options" : "config.yml");
     st.config = &cfg;
     set_luajit_runtime_mode(use_jit_backend);
     apply_options_to_runtime(st);
@@ -190,13 +199,20 @@ bool engine_stage_one(core_state &st) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
             "[eka2l1-lr] no Symbian device under %s — install firmware first\n",
             data_root.c_str());
-        st.app_settings.reset();
-        st.symsys.reset();
-        st.config = nullptr;
-        return false;
+        if (!allow_empty_devices) {
+            st.app_settings.reset();
+            st.symsys.reset();
+            st.config = nullptr;
+            st.stage_one_started = false;
+            return false;
+        }
+        // Extension callers (install_rom_ex, get_devices on empty storage) only
+        // need config + device_manager; skip kernel startup until firmware exists.
+        return true;
     }
 
     st.symsys->startup();
+    st.stage_one_started = true;
 
     st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
         if (st.gl_ready && st.graphics_driver) {
@@ -221,50 +237,9 @@ bool engine_stage_one(core_state &st) {
     return true;
 }
 
-bool engine_stage_two(core_state &st) {
-    if (!st.symsys || st.stage_two_done) {
-        return st.stage_two_done;
-    }
+namespace {
 
-    eka2l1::device_manager *dvc = st.symsys->get_device_manager();
-    if (!dvc || !dvc->get_current()) {
-        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
-            "[eka2l1-lr] stage two: no current device\n");
-        return false;
-    }
-
-    const std::string storage = st.config->storage;
-    st.symsys->mount(::drive_z, ::drive_media::rom,
-        eka2l1::add_path(storage, "drives/z/"),
-        ::io_attrib_internal | ::io_attrib_write_protected);
-
-    st.audio_driver = std::make_unique<libretro_audio_driver>(
-        static_cast<std::uint32_t>(st.config->audio_master_volume),
-        st.config->midi_backend == eka2l1::config::MIDI_BACKEND_MINIBAE
-            ? eka2l1::drivers::player_type_minibae
-            : eka2l1::drivers::player_type_tsf);
-    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_HSB, st.config->hsb_bank_path);
-    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_SF2, st.config->sf2_bank_path);
-    st.audio_driver->resume();
-    st.symsys->set_audio_driver(st.audio_driver.get());
-
-    {
-        struct stat sf2_st{};
-        const std::string &sf2 = st.config->sf2_bank_path;
-        EKA2L1_LR_LOG(RETRO_LOG_INFO,
-            "[eka2l1-lr] MIDI bank sf2=%s exists=%d midi_backend=%s\n",
-            sf2.c_str(),
-            (stat(sf2.c_str(), &sf2_st) == 0) ? 1 : 0,
-            st.config->midi_backend_string.c_str());
-    }
-
-    st.sensor_driver = eka2l1::drivers::sensor_driver::instantiate();
-    if (st.sensor_driver) {
-        st.symsys->set_sensor_driver(st.sensor_driver.get());
-    }
-
-    st.symsys->initialize_user_parties();
-
+void register_kernel_debug_callbacks(core_state &st) {
     if (auto *kern = st.symsys->get_kernel_system()) {
         kern->register_thread_kill_callback([](kernel::thread *thread,
             const std::string &category, const std::int32_t reason) {
@@ -318,30 +293,116 @@ bool engine_stage_two(core_state &st) {
             }
         });
     }
+}
+
+bool engine_mount_z_and_packages(core_state &st) {
+    const std::string storage = st.config->storage;
+    st.symsys->mount(::drive_z, ::drive_media::rom,
+        eka2l1::add_path(storage, "drives/z/"),
+        ::io_attrib_internal | ::io_attrib_write_protected);
+
+    st.symsys->initialize_user_parties();
 
     if (auto *pkg = st.symsys->get_packages()) {
         pkg->load_registries();
         pkg->migrate_legacy_registries();
     }
 
+    return true;
+}
+
+bool engine_start_runtime_threads(core_state &st) {
+    if (st.audio_driver && !st.stage_two_extension_only) {
+        return true;
+    }
+
+    st.audio_driver = std::make_unique<libretro_audio_driver>(
+        static_cast<std::uint32_t>(st.config->audio_master_volume),
+        st.config->midi_backend == eka2l1::config::MIDI_BACKEND_MINIBAE
+            ? eka2l1::drivers::player_type_minibae
+            : eka2l1::drivers::player_type_tsf);
+    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_HSB, st.config->hsb_bank_path);
+    st.audio_driver->set_bank_path(eka2l1::drivers::MIDI_BANK_TYPE_SF2, st.config->sf2_bank_path);
+    st.audio_driver->resume();
+    st.symsys->set_audio_driver(st.audio_driver.get());
+
+    {
+        struct stat sf2_st{};
+        const std::string &sf2 = st.config->sf2_bank_path;
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] MIDI bank sf2=%s exists=%d midi_backend=%s\n",
+            sf2.c_str(),
+            (stat(sf2.c_str(), &sf2_st) == 0) ? 1 : 0,
+            st.config->midi_backend_string.c_str());
+    }
+
+    st.sensor_driver = eka2l1::drivers::sensor_driver::instantiate();
+    if (st.sensor_driver) {
+        st.symsys->set_sensor_driver(st.sensor_driver.get());
+    }
+
+    register_kernel_debug_callbacks(st);
+
     if (st.graphics_driver) {
         register_screen_present_callbacks(st.symsys.get());
     }
 
     setup_input_bridge(st);
+    st.stage_two_extension_only = false;
+    start_os_thread();
+    return true;
+}
+
+} // namespace
+
+bool engine_stage_two(core_state &st, const bool extension_only) {
+    if (!st.symsys) {
+        return false;
+    }
+
+    if (st.stage_two_done) {
+        if (!extension_only && st.stage_two_extension_only) {
+            apply_options_to_runtime(st);
+            return engine_start_runtime_threads(st);
+        }
+        return true;
+    }
+
+    eka2l1::device_manager *dvc = st.symsys->get_device_manager();
+    if (!dvc || !dvc->get_current()) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] stage two: no current device\n");
+        return false;
+    }
+
+    if (!engine_mount_z_and_packages(st)) {
+        return false;
+    }
 
     apply_options_to_runtime(st);
     st.stage_two_done = true;
-    start_os_thread();
-    return true;
+
+    if (extension_only) {
+        st.stage_two_extension_only = true;
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] stage two (extension-only): no OS/audio threads\n");
+        return true;
+    }
+
+    st.stage_two_extension_only = false;
+    return engine_start_runtime_threads(st);
+}
+
+void engine_request_exit_if_started(core_state &st) {
+    if (st.symsys && st.stage_one_started) {
+        st.symsys->request_exit();
+    }
 }
 
 void engine_teardown_extension_session(core_state &st) {
     stop_os_thread();
     unregister_screen_present_callbacks();
-    if (st.symsys) {
-        st.symsys->request_exit();
-    }
+    engine_request_exit_if_started(st);
     st.window.reset();
     st.audio_driver.reset();
     st.sensor_driver.reset();
@@ -349,9 +410,13 @@ void engine_teardown_extension_session(core_state &st) {
     st.app_settings.reset();
     st.symsys.reset();
     st.config = nullptr;
+    st.stage_one_started = false;
     st.stage_two_done = false;
+    st.stage_two_extension_only = false;
     st.gl_ready = false;
     st.extension_session_owned = false;
+    st.extension_session_refs = 0;
+    eka2l1::log::shutdown_log();
 }
 
 bool extension_ensure_engine(core_state &st, const std::uint32_t need) {
@@ -381,18 +446,19 @@ bool extension_ensure_engine(core_state &st, const std::uint32_t need) {
                 "ready — finish retro_load_game / context_reset first\n");
             return false;
         }
-        return engine_stage_two(st);
+        const bool extension_only = st.extension_session_owned && !st.game_loaded;
+        return engine_stage_two(st, extension_only);
     }
 
     // Cold bootstrap for extension-only callers.
-    if (!engine_stage_one(st)) {
+    if (!engine_stage_one(st, /*allow_empty_devices=*/true)) {
         return false;
     }
 
     st.extension_session_owned = true;
     ++st.extension_session_refs;
 
-    if (want_two && !engine_stage_two(st)) {
+    if (want_two && !engine_stage_two(st, /*extension_only=*/true)) {
         engine_teardown_extension_session(st);
         if (st.extension_session_refs > 0) {
             --st.extension_session_refs;

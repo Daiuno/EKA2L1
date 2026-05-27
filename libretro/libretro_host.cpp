@@ -13,6 +13,7 @@
 // queue on the main thread with a live GL context.
 
 #include "libretro_host.h"
+#include "libretro_engine.h"
 #include "libretro_internal.h"
 
 #include <drivers/audio/libretro_stream_notify.h>
@@ -99,9 +100,7 @@ void stop_os_thread() {
     g_os.stop_requested.store(true, std::memory_order_release);
 
     auto &st = state();
-    if (st.symsys) {
-        st.symsys->request_exit();
-    }
+    engine_request_exit_if_started(st);
 
     if (g_os.thread.joinable()) {
         g_os.thread.join();

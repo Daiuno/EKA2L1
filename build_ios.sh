@@ -75,8 +75,15 @@ esac
 if [ "$SCRIPTING_CMAKE" != "ON" ]; then
     LUAJIT_JIT_CMAKE=OFF
 fi
+LOG_CMAKE=ON
+case "${ENABLE_LOG:-true}" in
+    0|OFF|off|NO|no|FALSE|false)
+        LOG_CMAKE=OFF
+        ;;
+esac
 echo "      Lua scripting: $SCRIPTING_CMAKE (default ON; set EKA2L1_IOS_DISABLE_SCRIPTING=1 to disable)"
 echo "      LuaJIT JIT capability: $LUAJIT_JIT_CMAKE (runtime follows eka2l1_cpu_backend; set EKA2L1_IOS_DISABLE_LUAJIT_JIT=1 to compile it out)"
+echo "      Logging (spdlog + LOG_* / EKA2L1_LR_LOG): $LOG_CMAKE (set ENABLE_LOG=false to strip from the core)"
 cmake \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake \
@@ -86,6 +93,7 @@ cmake \
     -DEKA2L1_BUILD_TOOLS=OFF \
     -DEKA2L1_BUILD_TESTS=OFF \
     -DEKA2L1_ENABLE_SCRIPTING_ABILITY="$SCRIPTING_CMAKE" \
+    -DEKA2L1_ENABLE_LOG="$LOG_CMAKE" \
     . -B"$BUILD_DIR"
 
 # -----------------------------------------------------------------------------

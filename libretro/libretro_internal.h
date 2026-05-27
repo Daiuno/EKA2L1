@@ -60,7 +60,9 @@ struct core_state {
     eka2l1::config::state *config = nullptr;
 
     bool game_loaded   = false;
+    bool stage_one_started = false; // symsys->startup() completed (cpu/kern live)
     bool stage_two_done = false;
+    bool stage_two_extension_only = false; // metadata APIs — no OS/audio threads
     bool gl_ready      = false;
     bool first_frame   = true;
     bool jit_cpu_backend = false; // dynarmic — OS thread yields more often
@@ -108,7 +110,13 @@ core_state &state();
 // Drain all pending GL command lists (must run on the libretro main thread).
 std::size_t pump_all_pending_graphics(core_state &st);
 
-// Logging helper (cheap, ASCII-only) --------------------------------------
+// Logging helper (cheap, ASCII-only). Engine LOG_* uses spdlog; this macro is
+// for the libretro glue layer (bootstrap, GL, extension API) before/without
+// engine_stage_one. Disabled entirely when CMAKE sets DISABLE_LOGGING.
+#if defined(DISABLE_LOGGING)
+#define EKA2L1_LR_LOG(level, ...) do {} while (0)
+#define EKA2L1_LR_TRACE(...)      do {} while (0)
+#else
 #define EKA2L1_LR_LOG(level, ...)                                \
     do {                                                         \
         if (eka2l1::libretro::log_cb) {                          \
@@ -125,6 +133,7 @@ std::size_t pump_all_pending_graphics(core_state &st);
     EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr][trace] " __VA_ARGS__)
 #else
 #define EKA2L1_LR_TRACE(...) do {} while (0)
+#endif
 #endif
 
 } // namespace eka2l1::libretro

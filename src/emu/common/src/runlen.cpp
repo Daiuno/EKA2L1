@@ -20,8 +20,9 @@
 
 #include <common/algorithm.h>
 #include <common/buffer.h>
-#include <common/log.h>
 #include <common/runlen.h>
+
+#include <cassert>
 
 namespace eka2l1 {
     template <size_t BIT>

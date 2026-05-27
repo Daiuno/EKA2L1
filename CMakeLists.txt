@@ -20,6 +20,12 @@ option(EKA2L1_ENABLE_DISCORD_RICH_PRESENCE "Enable support for Discord Rich Pres
 option(LIBRETRO "Set to ON to generate the libretro target" OFF)
 option(LIBRETRO_ENABLE_SCRIPTING "Enable Lua scripting in libretro builds" ON)
 option(LIBRETRO_IOS_ENABLE_LUAJIT_JIT "Enable LuaJIT JIT capability in iOS libretro builds" ON)
+# When OFF, LOG_* / EKA2L1_LR_LOG become no-ops and spdlog is not linked (smaller iOS core).
+option(EKA2L1_ENABLE_LOG "Enable spdlog-based engine logging and libretro log macros" ON)
+
+if(NOT EKA2L1_ENABLE_LOG)
+    add_compile_definitions(DISABLE_LOGGING)
+endif()
 
 if(LIBRETRO)
     add_compile_definitions(__LIBRETRO__=1 LIBRETRO=1 EKA2L1_LIBRETRO=1)

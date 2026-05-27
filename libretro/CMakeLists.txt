@@ -70,6 +70,7 @@ endif()
 # ---------------------------------------------------------------------------
 target_include_directories(eka2l1_libretro PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../src/external/stb
 )
 
 add_library(eka2l1_libretro_headers INTERFACE)
@@ -143,9 +144,12 @@ endforeach()
 
 # Required externals that ship with EKA2L1 and don't need iOS-special handling
 # (they're either header-only or pure C/C++ that builds for any Clang target).
-foreach(extlib yaml-cpp sqlite3 fmt pugixml miniz xxHash lunasvg freetype
-               capstone-static spdlog mbedcrypto mbedtls mbedx509 glm glad
-               libtess2 thread-pool re2 uvw)
+set(EKA2L1_LIBRETRO_EXTLIBS yaml-cpp sqlite3 fmt pugixml miniz xxHash lunasvg freetype
+    capstone-static mbedcrypto mbedtls mbedx509 glm glad libtess2 thread-pool re2 uvw)
+if(EKA2L1_ENABLE_LOG)
+    list(APPEND EKA2L1_LIBRETRO_EXTLIBS spdlog)
+endif()
+foreach(extlib ${EKA2L1_LIBRETRO_EXTLIBS})
     if(TARGET ${extlib})
         target_link_libraries(eka2l1_libretro PRIVATE ${extlib})
     endif()

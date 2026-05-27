@@ -16,6 +16,43 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifdef DISABLE_LOGGING
+
+#include <common/log.h>
+
+namespace eka2l1 {
+    bool already_setup = false;
+
+    const char *log_class_to_string(const log_class cls) {
+        if (cls >= LOG_CLASS_COUNT) {
+            return nullptr;
+        }
+
+#define LOGCLASS(name, short_nice_name, nice_name) short_nice_name,
+        static const char *LOG_CLASS_NAME_ARRAYS[LOG_CLASS_COUNT] = {
+#include <common/logclass.def>
+#undef LOGCLASS
+        };
+
+        return LOG_CLASS_NAME_ARRAYS[static_cast<int>(cls)];
+    }
+
+    namespace log {
+        void setup_log(std::shared_ptr<base_logger>) {}
+        void toggle_console() {}
+        bool is_console_enabled() {
+            return false;
+        }
+
+#if defined(EKA2L1_LIBRETRO)
+        void attach_libretro_log_sink(libretro_log_sink_fn, const char *) {}
+        void shutdown_log() {}
+#endif
+    }
+} // namespace eka2l1
+
+#else // DISABLE_LOGGING
+
 #include <common/algorithm.h>
 #include <common/fileutils.h>
 #include <common/log.h>
@@ -237,28 +274,53 @@ namespace eka2l1 {
             void flush_() override {}
         };
 
+        std::shared_ptr<libretro_forward_sink> libretro_forward_sink_ptr;
+        std::shared_ptr<spdlog::sinks::basic_file_sink_mt> libretro_file_sink_ptr;
+
         void attach_libretro_log_sink(const libretro_log_sink_fn fn,
                                       const char *file_dir) {
             if (!already_setup || !color_dist_sink || !fn) {
                 return;
             }
 
-            color_dist_sink->add_sink(
-                std::make_shared<libretro_forward_sink>(fn));
+            // Extension APIs bootstrap engine_stage_one repeatedly; only attach
+            // sinks once so log lines are not duplicated per call.
+            if (!libretro_forward_sink_ptr) {
+                libretro_forward_sink_ptr =
+                    std::make_shared<libretro_forward_sink>(fn);
+                color_dist_sink->add_sink(libretro_forward_sink_ptr);
+            } else {
+                libretro_forward_sink_ptr->forward = fn;
+            }
 
-            if (file_dir && file_dir[0] != '\0') {
+            if (file_dir && file_dir[0] != '\0' && !libretro_file_sink_ptr) {
                 try {
                     const std::string path =
                         add_path(file_dir, "EKA2L1.log");
-                    color_dist_sink->add_sink(
+                    libretro_file_sink_ptr =
                         std::make_shared<spdlog::sinks::basic_file_sink_mt>(
-                            path, true));
+                            path, true);
+                    color_dist_sink->add_sink(libretro_file_sink_ptr);
                 } catch (const spdlog::spdlog_ex &) {
                     // Sandbox or permission issue — frontend sink still works.
                 }
             }
         }
 #endif
+
+        void shutdown_log() {
+#if defined(EKA2L1_LIBRETRO)
+            libretro_forward_sink_ptr.reset();
+            libretro_file_sink_ptr.reset();
+#endif
+            if (spd_logger) {
+                spd_logger->flush();
+            }
+            spd_logger.reset();
+            color_dist_sink.reset();
+            filterings.reset();
+            already_setup = false;
+        }
 
         void setup_log(std::shared_ptr<base_logger> gui_logger) {
             if (already_setup) {
@@ -361,3 +423,5 @@ namespace eka2l1 {
         }
     }
 }
+
+#endif // DISABLE_LOGGING

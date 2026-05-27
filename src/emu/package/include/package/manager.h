@@ -90,6 +90,8 @@ namespace eka2l1 {
 
             void migrate_legacy_registries();
             void load_registries();
+            // Drop in-memory package entries and rescan sisregistry from disk.
+            void reload_registries();
 
             const std::size_t package_count() const {
                 return objects_.size();

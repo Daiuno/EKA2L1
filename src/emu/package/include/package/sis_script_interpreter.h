@@ -66,7 +66,7 @@ namespace eka2l1 {
             std::vector<std::u16string> gathered_sis_paths;
 
             struct extract_target_info {
-                std::string file_path_;
+                std::u16string virt_path_;
                 std::uint32_t data_unit_index_;
                 std::uint16_t data_unit_block_index_;
             };
@@ -128,7 +128,7 @@ namespace eka2l1 {
              * \param data_idx      The index of the source buffer in block buffer.
              * \param crr_block_idx The block index..
              */
-            bool extract_file(const std::string &path, const uint32_t idx, uint16_t crr_blck_idx);
+            bool extract_file(const std::u16string &virt_path, const uint32_t idx, uint16_t crr_blck_idx);
 
         public:
             show_text_func show_text; ///< Hook function to display texts.

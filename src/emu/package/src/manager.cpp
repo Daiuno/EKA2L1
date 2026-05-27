@@ -145,6 +145,14 @@ namespace eka2l1 {
             }
         }
 
+        void packages::reload_registries() {
+            {
+                const std::lock_guard<std::mutex> guard(lockdown);
+                objects_.clear();
+            }
+            load_registries();
+        }
+
         void packages::migrate_legacy_registries() {
             const std::string app_registry_file_path = add_path(conf->storage, APP_REGISTRY_FILENAME);
             if (!common::exists(app_registry_file_path)) {
@@ -452,10 +460,11 @@ namespace eka2l1 {
                 return false;
             }
 
-            // Delete registry file
+            // Delete registry file and associated controllers via Symbian VFS paths
+            // (get_raw_path + physical delete_folder fails on case-sensitive hosts).
             const std::u16string vpath = get_virtual_registry_regfile(residing_, pkg.uid, pkg.index);
+            sys->delete_entry(vpath);
 
-            // Delete associated controllers
             for (std::size_t i = 0; i < pkg.controller_infos.size(); i++) {
                 const std::u16string ctrl_path = add_path(get_virtual_registry_folder(residing_, pkg.uid),
                     fmt::format(package::CONTROLLER_FILE_FORMAT, pkg.index, pkg.controller_infos[i].offset));
@@ -467,10 +476,14 @@ namespace eka2l1 {
             objects_.erase(pkg_ite);
 
             if (objects_.find(pkg.uid) == objects_.end()) {
-                std::u16string the_reg_path = get_virtual_registry_folder(residing_, pkg.uid);
-                if (std::optional<std::u16string> real_reg_path = sys->get_raw_path(the_reg_path)) {
-                    common::delete_folder(common::ucs2_to_utf8(real_reg_path.value()));
+                const std::u16string folder = get_virtual_registry_folder(residing_, pkg.uid);
+                if (std::unique_ptr<directory> reg_dir = sys->open_dir(
+                        add_path(folder, u"*"), {}, io_attrib_include_file | io_attrib_include_dir)) {
+                    while (std::optional<entry_info> ent = reg_dir->get_next_entry()) {
+                        sys->delete_entry(common::utf8_to_ucs2(ent->full_path));
+                    }
                 }
+                sys->delete_entry(folder);
             }
 
             return true;
