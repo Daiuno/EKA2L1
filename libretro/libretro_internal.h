@@ -105,6 +105,14 @@ struct core_state {
 // Persisted config for stage_one (survives extension teardown of symsys).
 eka2l1::config::state &extension_config_storage();
 
+// Clear extension API string caches and persisted cfg between core sessions.
+void clear_extension_caches();
+void reset_extension_config_storage();
+
+// Tear down a game or full core session. Call engine_prepare_shutdown_threads()
+// first (without holding st.lock), then invoke this under st.lock.
+void engine_prepare_shutdown_threads(core_state &st);
+
 core_state &state();
 
 // Drain all pending GL command lists (must run on the libretro main thread).

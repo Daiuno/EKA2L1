@@ -1236,7 +1236,23 @@ void fill_packages_for_uid(::eka2l1::manager::packages *pkgs, std::uint32_t uid,
     slot.entry.package_count = static_cast<uint32_t>(slot.packages.size());
 }
 
+void clear_extension_caches_impl() {
+    g_devices_cache = {};
+    g_games_cache = {};
+    g_storage_dir_cache.clear();
+    g_install_device_cache = {};
+    g_install_game_cache = {};
+}
+
 } // namespace
+} // namespace eka2l1::libretro
+
+namespace eka2l1::libretro {
+
+void clear_extension_caches() {
+    clear_extension_caches_impl();
+}
+
 } // namespace eka2l1::libretro
 
 

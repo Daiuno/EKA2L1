@@ -24,6 +24,7 @@ set(LIBRETRO_CORE_SOURCES
     libretro_extension.cpp
     libretro_engine.cpp
     libretro_host.cpp
+    libretro_throttle.cpp
     libretro_screen.cpp
     libretro_scripting_ffi.cpp
 )
@@ -39,6 +40,7 @@ set(LIBRETRO_CORE_HEADERS
     libretro_internal.h
     libretro_eka2l1.h
     libretro_host.h
+    libretro_throttle.h
     libretro_screen.h
 )
 

@@ -8,6 +8,8 @@
 // retro_run only presents video; it does not run Symbian.
 
 #include "libretro_audio.h"
+#include "libretro_host.h"
+#include "libretro_throttle.h"
 #include "libretro_internal.h"
 
 #include <drivers/audio/backend/baeplat_impl.h>
@@ -941,6 +943,12 @@ void libretro_audio_driver::audio_thread_main() {
     auto next_wake = clock::now();
 
     while (audio_running_.load(std::memory_order_acquire)) {
+        if (emulation_is_paused()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            next_wake = clock::now();
+            continue;
+        }
+
         if (audio_batch_cb) {
             run_audio_chunk(kAudioChunkFrames);
         } else {
@@ -952,6 +960,34 @@ void libretro_audio_driver::audio_thread_main() {
         next_wake += period;
         std::this_thread::sleep_until(next_wake);
     }
+}
+
+void shutdown_libretro_audio_globals() {
+    std::lock_guard<std::mutex> guard(g_eng.lock);
+    g_eng.streams.clear();
+    g_eng.pending.clear();
+    g_eng.batch.clear();
+    g_eng.out_pcm.clear();
+    g_eng.dc_l.reset();
+    g_eng.dc_r.reset();
+}
+
+void flush_libretro_audio_buffers() {
+    std::lock_guard<std::mutex> guard(g_eng.lock);
+    for (auto *s : g_eng.streams) {
+        if (!s || !s->is_alive()) {
+            continue;
+        }
+        const std::size_t n = s->carry_frame_count();
+        if (n > 0) {
+            s->drop(n);
+        }
+    }
+    g_eng.pending.clear();
+    g_eng.batch.clear();
+    g_eng.out_pcm.clear();
+    g_eng.dc_l.reset();
+    g_eng.dc_r.reset();
 }
 
 } // namespace eka2l1::libretro

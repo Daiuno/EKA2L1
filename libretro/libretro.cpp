@@ -9,6 +9,7 @@
 
 #include "libretro_eka2l1.h"
 #include "libretro_engine.h"
+#include "libretro_throttle.h"
 #include "libretro_host.h"
 #include "libretro_screen.h"
 #include "libretro_internal.h"
@@ -290,24 +291,20 @@ RETRO_API void retro_init(void) {
 
 RETRO_API void retro_deinit(void) {
     auto &st = state();
-    stop_os_thread();
-    std::lock_guard<std::mutex> guard(st.lock);
-    if (st.graphics_driver) {
-        st.graphics_driver->abort();
+    engine_prepare_shutdown_threads(st);
+    {
+        std::lock_guard<std::mutex> guard(st.lock);
+        engine_shutdown_game_session(st);
     }
-    st.window.reset();
-    st.audio_driver.reset();
-    st.sensor_driver.reset();
-    st.symsys.reset();
-    st.app_settings.reset();
-    st.graphics_driver.reset();
-    st.game_loaded     = false;
-    st.stage_one_started = false;
-    st.stage_two_done  = false;
-    st.gl_ready        = false;
-    st.first_frame     = true;
-    st.extension_session_owned = false;
-    st.extension_session_refs  = 0;
+
+    env_cb         = nullptr;
+    video_cb       = nullptr;
+    audio_cb       = nullptr;
+    audio_batch_cb = nullptr;
+    input_poll_cb  = nullptr;
+    input_state_cb = nullptr;
+    log_cb         = nullptr;
+    std::memset(&hw_render, 0, sizeof(hw_render));
 }
 
 RETRO_API unsigned retro_api_version(void) {
@@ -357,6 +354,8 @@ RETRO_API void retro_run(void) {
     static std::uint64_t run_serial = 0;
     const std::uint64_t frame = ++run_serial;
 
+    sync_throttle_from_runloop();
+
     EKA2L1_LR_TRACE("retro_run #%llu enter", static_cast<unsigned long long>(frame));
 
     bool updated = false;
@@ -389,14 +388,10 @@ RETRO_API void retro_run(void) {
 
     poll_input();
 
-    // Main thread: drain GL queue from the OS thread, then composite to HW FBO.
-    // Symbian CPU/MMF scheduling runs on the dedicated OS thread (libretro_host).
-    if (st.stage_two_done && st.gl_ready && st.graphics_driver) {
-        pump_all_pending_graphics(st);
-    }
-
     EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));
     render_frame();
+
+    touch_run_heartbeat();
 
     EKA2L1_LR_TRACE("retro_run #%llu leave", static_cast<unsigned long long>(frame));
 }
@@ -484,31 +479,11 @@ RETRO_API bool retro_load_game_special(unsigned, const struct retro_game_info *,
 
 RETRO_API void retro_unload_game(void) {
     auto &st = state();
-    unregister_screen_present_callbacks();
-    stop_os_thread();
-    std::lock_guard<std::mutex> guard(st.lock);
-    if (st.symsys) {
-        engine_request_exit_if_started(st);
-        st.symsys->set_graphics_driver(nullptr);
-        st.symsys->set_audio_driver(nullptr);
+    engine_prepare_shutdown_threads(st);
+    {
+        std::lock_guard<std::mutex> guard(st.lock);
+        engine_shutdown_game_session(st);
     }
-    if (st.graphics_driver) {
-        st.graphics_driver->abort();
-    }
-    st.window.reset();
-    st.audio_driver.reset();
-    st.sensor_driver.reset();
-    st.symsys.reset();
-    st.app_settings.reset();
-    st.graphics_driver.reset();
-    st.config = nullptr;
-    st.game_loaded = false;
-    st.stage_one_started = false;
-    st.stage_two_done = false;
-    st.gl_ready = false;
-    st.first_frame = true;
-    st.extension_session_owned = false;
-    st.extension_session_refs = 0;
 }
 
 RETRO_API unsigned retro_get_region(void) {

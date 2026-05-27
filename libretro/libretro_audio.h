@@ -47,4 +47,10 @@ private:
     std::atomic<bool> audio_running_{false};
 };
 
+// Drop module-global mixer state after the audio driver is gone.
+void shutdown_libretro_audio_globals();
+
+// Discard queued PCM/carry when emulation is paused or torn down.
+void flush_libretro_audio_buffers();
+
 } // namespace eka2l1::libretro

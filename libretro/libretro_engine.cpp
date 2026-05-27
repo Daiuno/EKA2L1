@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "libretro_engine.h"
 #include "libretro_host.h"
-
 #include "libretro_audio.h"
 #include "libretro_emu_window.h"
 #include "libretro_input.h"
@@ -113,6 +112,12 @@ void forward_core_log_to_frontend(const int level, const char *msg) {
 
 eka2l1::config::state &extension_config_storage() {
     return cfg_singleton();
+}
+
+void reset_extension_config_storage() {
+    auto &cfg = cfg_singleton();
+    cfg.~state();
+    new (&cfg) eka2l1::config::state{};
 }
 
 bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
@@ -399,24 +404,63 @@ void engine_request_exit_if_started(core_state &st) {
     }
 }
 
-void engine_teardown_extension_session(core_state &st) {
-    stop_os_thread();
+void engine_prepare_shutdown_threads(core_state &st) {
     unregister_screen_present_callbacks();
     engine_request_exit_if_started(st);
+    stop_os_thread();
+}
+
+void engine_shutdown_game_session(core_state &st) {
+    if (st.symsys) {
+        st.symsys->set_graphics_driver(nullptr);
+    }
+
+    if (st.graphics_driver) {
+        st.graphics_driver->abort();
+    }
+
     st.window.reset();
-    st.audio_driver.reset();
     st.sensor_driver.reset();
-    st.graphics_driver.reset();
+
+    // symsys owns dsp_epoc_player → player_tsf objects that still reference
+    // libretro_audio_driver via player_tsf::driver_. Tear the engine down
+    // before resetting st.audio_driver so player destructors can detach safely.
+    if (st.symsys) {
+        st.symsys->set_audio_driver(nullptr);
+    }
     st.app_settings.reset();
     st.symsys.reset();
     st.config = nullptr;
+
+    st.audio_driver.reset();
+    st.graphics_driver.reset();
+
+    shutdown_libretro_audio_globals();
+    reset_os_thread_state();
+    clear_extension_caches();
+    reset_extension_config_storage();
+    eka2l1::log::shutdown_log();
+
+    st.system_dir.clear();
+    st.save_dir.clear();
+    st.content_path.clear();
+    st.launch_arg.clear();
+    st.launch_action = core_state::pending_action::none;
+    st.target_app_uid = 0;
+    st.game_loaded = false;
     st.stage_one_started = false;
     st.stage_two_done = false;
     st.stage_two_extension_only = false;
     st.gl_ready = false;
+    st.first_frame = true;
+    st.jit_cpu_backend = false;
     st.extension_session_owned = false;
     st.extension_session_refs = 0;
-    eka2l1::log::shutdown_log();
+}
+
+void engine_teardown_extension_session(core_state &st) {
+    engine_prepare_shutdown_threads(st);
+    engine_shutdown_game_session(st);
 }
 
 bool extension_ensure_engine(core_state &st, const std::uint32_t need) {

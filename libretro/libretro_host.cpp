@@ -15,6 +15,8 @@
 #include "libretro_host.h"
 #include "libretro_engine.h"
 #include "libretro_internal.h"
+#include "libretro_audio.h"
+#include "libretro_throttle.h"
 
 #include <drivers/audio/libretro_stream_notify.h>
 
@@ -39,6 +41,7 @@ struct os_thread_state {
 };
 
 os_thread_state g_os;
+bool            g_os_thread_pause_applied = false;
 
 void os_thread_main(core_state *st) {
     eka2l1::common::set_thread_name(kOsThreadName);
@@ -46,7 +49,31 @@ void os_thread_main(core_state *st) {
 
     EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] %s running\n", kOsThreadName);
 
+    bool prev_idle = false;
+
     while (!g_os.stop_requested.load(std::memory_order_acquire)) {
+        const bool idle = emulation_is_paused();
+        if (idle != prev_idle) {
+            if (idle) {
+                flush_libretro_audio_buffers();
+            }
+            prev_idle = idle;
+        }
+
+        if (idle) {
+            if (!g_os_thread_pause_applied && st && st->symsys) {
+                st->symsys->pause();
+                g_os_thread_pause_applied = true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
+            continue;
+        }
+
+        if (g_os_thread_pause_applied && st && st->symsys) {
+            st->symsys->unpause();
+            g_os_thread_pause_applied = false;
+        }
+
         if (!st || !st->stage_two_done || !st->gl_ready || !st->symsys) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
@@ -113,6 +140,14 @@ void stop_os_thread() {
 
 bool os_thread_is_running() {
     return g_os.started.load(std::memory_order_acquire);
+}
+
+void reset_os_thread_state() {
+    stop_os_thread();
+    reset_emulation_throttle();
+    g_os_thread_pause_applied = false;
+    g_os.~os_thread_state();
+    new (&g_os) os_thread_state{};
 }
 
 } // namespace eka2l1::libretro

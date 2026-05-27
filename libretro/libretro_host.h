@@ -7,9 +7,9 @@ namespace eka2l1::libretro {
 
 struct core_state;
 
-// Start/stop the dedicated Symbian OS thread (continuous symsys->loop).
 void start_os_thread();
 void stop_os_thread();
 bool os_thread_is_running();
+void reset_os_thread_state();
 
 } // namespace eka2l1::libretro

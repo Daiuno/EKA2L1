@@ -27,6 +27,13 @@ void engine_teardown_extension_session(core_state &st);
 // request_exit() requires startup(); no-op when stage one stopped early.
 void engine_request_exit_if_started(core_state &st);
 
+// Stop Symbian OS thread and request engine exit. Safe without st.lock.
+void engine_prepare_shutdown_threads(core_state &st);
+
+// Tear down engine + module globals. Call engine_prepare_shutdown_threads()
+// first, then invoke under st.lock.
+void engine_shutdown_game_session(core_state &st);
+
 enum extension_engine_need : std::uint32_t {
     ENGINE_NEED_NONE       = 0,
     ENGINE_NEED_STAGE_ONE  = 1 << 0,
