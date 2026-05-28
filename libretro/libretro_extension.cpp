@@ -13,6 +13,7 @@
 #include "libretro_paths.h"
 
 #include <common/cvt.h>
+#include <common/crypt.h>
 #include <common/fileutils.h>
 #include <common/algorithm.h>
 #include <common/buffer.h>
@@ -44,6 +45,9 @@
 #include <utils/apacmd.h>
 
 #include <lunasvg.h>
+
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -308,6 +312,86 @@ bool finalize_icon_rgba(std::vector<std::uint8_t> rgba, std::uint32_t src_w, std
     return encode_rgba_as_png(rgba, dst_w, dst_h, png_out);
 }
 
+std::string clean_base64_payload(const char *begin, const char *end) {
+    std::string cleaned;
+    cleaned.reserve(static_cast<std::size_t>(end - begin));
+    for (const char *p = begin; p != end; ++p) {
+        const char c = *p;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        }
+        cleaned.push_back(c);
+    }
+    while (cleaned.size() % 4 != 0) {
+        cleaned.push_back('=');
+    }
+    return cleaned;
+}
+
+bool extract_svg_embedded_image_base64(const std::string &svg_text, std::string &base64_out) {
+    static constexpr const char *k_marker = "base64,";
+    const std::size_t marker_pos = svg_text.find(k_marker);
+    if (marker_pos == std::string::npos) {
+        return false;
+    }
+
+    const char *payload_begin = svg_text.data() + marker_pos + std::strlen(k_marker);
+    const char *payload_end = payload_begin;
+    const char *const svg_end = svg_text.data() + svg_text.size();
+    while (payload_end < svg_end && *payload_end != '"' && *payload_end != '\'') {
+        ++payload_end;
+    }
+    if (payload_end == payload_begin) {
+        return false;
+    }
+
+    base64_out = clean_base64_payload(payload_begin, payload_end);
+    return !base64_out.empty();
+}
+
+bool decode_rgba_from_svg_embedded_image(const std::string &svg_text,
+                                         std::vector<std::uint8_t> &rgba,
+                                         std::uint32_t &out_w, std::uint32_t &out_h) {
+    std::string base64_payload;
+    if (!extract_svg_embedded_image_base64(svg_text, base64_payload)) {
+        return false;
+    }
+
+    const std::size_t image_size = ::eka2l1::crypt::base64_decode(
+        reinterpret_cast<const std::uint8_t *>(base64_payload.data()), base64_payload.size(),
+        nullptr, 0);
+    if (image_size == 0) {
+        return false;
+    }
+
+    std::vector<std::uint8_t> image_bytes(image_size);
+    if (::eka2l1::crypt::base64_decode(
+            reinterpret_cast<const std::uint8_t *>(base64_payload.data()), base64_payload.size(),
+            reinterpret_cast<char *>(image_bytes.data()), image_bytes.size()) != image_size) {
+        return false;
+    }
+
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+    unsigned char *pixels = stbi_load_from_memory(
+        image_bytes.data(), static_cast<int>(image_bytes.size()),
+        &width, &height, &channels, 4);
+    if (!pixels || width <= 0 || height <= 0) {
+        if (pixels) {
+            stbi_image_free(pixels);
+        }
+        return false;
+    }
+
+    out_w = static_cast<std::uint32_t>(width);
+    out_h = static_cast<std::uint32_t>(height);
+    const std::size_t rgba_size = static_cast<std::size_t>(out_w) * static_cast<std::size_t>(out_h) * 4;
+    rgba.assign(pixels, pixels + rgba_size);
+    stbi_image_free(pixels);
+    return true;
+}
+
 bool decode_rgba_from_mif(::eka2l1::io_system *io,
                           const ::eka2l1::apa_app_registry &reg,
                           std::vector<std::uint8_t> &rgba, std::uint32_t &out_w,
@@ -374,6 +458,13 @@ bool decode_rgba_from_mif(::eka2l1::io_system *io,
     const std::string svg_text = svg_stream.content();
     if (svg_text.empty()) {
         return false;
+    }
+
+    // Symbian often stores raster icons as SVG wrappers around a base64 PNG/JPEG
+    // (<image xlink:href="data:...base64,...">). lunasvg is vector-only, so try
+    // extracting the embedded bitmap before falling back to vector rendering.
+    if (decode_rgba_from_svg_embedded_image(svg_text, rgba, out_w, out_h)) {
+        return true;
     }
 
     std::unique_ptr<lunasvg::Document> document =
