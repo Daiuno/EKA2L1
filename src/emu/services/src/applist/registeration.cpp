@@ -619,6 +619,10 @@ namespace eka2l1 {
     }
 
     bool read_icon_data_aif(common::ro_stream *stream, fbs_server *serv, std::vector<apa_app_icon> &icon_list, const address rom_addr) {
+        if (!serv) {
+            return true;
+        }
+
         // Seek to header pos, over the UIDs
         epoc::uid_type uids;
         if (stream->read(&uids, sizeof(epoc::uid_type)) != sizeof(epoc::uid_type)) {

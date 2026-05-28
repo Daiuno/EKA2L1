@@ -168,9 +168,11 @@ namespace eka2l1 {
             // So we use a mutex to safeguard it
             const std::lock_guard<std::mutex> guard(list_access_mut_);
 
-            if (!read_icon_data_aif(reinterpret_cast<common::ro_stream *>(&std_rsc_raw), fbsserv, reg.app_icons,
-                                    romaddr)) {
-                return false;
+            if (fbsserv) {
+                if (!read_icon_data_aif(reinterpret_cast<common::ro_stream *>(&std_rsc_raw), fbsserv, reg.app_icons,
+                                        romaddr)) {
+                    return false;
+                }
             }
         }
 
@@ -461,6 +463,14 @@ namespace eka2l1 {
 
     bool applist_server::rescan_registries(eka2l1::io_system *io) {
         LOG_INFO(SERVICE_APPLIST, "Loading app registries");
+
+        if (!fbsserv) {
+            fbsserv = reinterpret_cast<fbs_server *>(kern->get_by_name<service::server>(
+                epoc::get_fbs_server_name_by_epocver(kern->get_epoc_version())));
+
+            fsserv = kern->get_by_name<eka2l1::fs_server>(epoc::fs::get_server_name_through_epocver(
+                kern->get_epoc_version()));
+        }
 
         std::atomic_bool global_modified = false;
 

@@ -75,7 +75,7 @@ extern "C" {
  * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
  * returned integer.
  */
-#define RETRO_EKA2L1_EXTENSION_VERSION 10
+#define RETRO_EKA2L1_EXTENSION_VERSION 11
 
 LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
 
@@ -171,6 +171,12 @@ LIBRETRO_EKA2L1_API void retro_eka2l1_rescan_devices(void);
  * decoded from the app's Symbian icon (.mbm / .mif / embedded bitmap). Pass directly
  * to `+[UIImage imageWithData:]` on iOS. NULL / 0 when no icon or decode failed.
  * Memory is owned by the core until the next list helper call.
+ *
+ * `compatible_device` — firmware on which this app has a launchable AppList entry
+ * (`app_path` non-NULL). Populated by `retro_eka2l1_install_game` on success and
+ * by `retro_eka2l1_get_games` for `RETRO_EKA2L1_APP_KIND_USER` (equals the queried
+ * `device_index`). String fields are owned by the core until the next call to the
+ * same helper.
  */
 typedef struct retro_eka2l1_app_entry {
     uint32_t uid;
@@ -183,6 +189,7 @@ typedef struct retro_eka2l1_app_entry {
     bool is_system_app;
     bool is_hidden;            /* `caps.is_hidden`, surfaced for completeness */
     bool is_user_installed;    /* true when backed by a removable package entry */
+    retro_eka2l1_device_entry compatible_device;
 } retro_eka2l1_app_entry;
 
 typedef struct retro_eka2l1_install_game_package {
@@ -200,23 +207,28 @@ typedef struct retro_eka2l1_install_game_package {
  *   RETRO_EKA2L1_APP_KIND_SYSTEM   — Z: ROM shell entries with UID < 0x10300000
  *   RETRO_EKA2L1_APP_KIND_FIRMWARE — AppList apps shipped with firmware (no user
  *                                    removable package registered for the UID)
- *   RETRO_EKA2L1_APP_KIND_USER     — apps backed by at least one removable package
- *                                    (.sis / .n-gage user installs)
+ *   RETRO_EKA2L1_APP_KIND_USER     — user-installed games that are launchable on
+ *                                    `device_index` AND backed by at least one
+ *                                    removable package (.sis / .n-gage). Requires
+ *                                    a non-NULL `app_path` and a bound package
+ *                                    entry (package UID may differ from app UID on
+ *                                    S60v1/v2). Use for game libraries and uninstall
+ *                                    lists.
  *
- * Pass `0` or `RETRO_EKA2L1_APP_KIND_USER` alone for the legacy behaviour
- * (user-installed games only). Use `RETRO_EKA2L1_APP_KIND_ALL` for every kind.
+ * Pass `0` or `RETRO_EKA2L1_APP_KIND_USER` alone for user-installed launchable
+ * games on the chosen firmware. Use `RETRO_EKA2L1_APP_KIND_ALL` for every kind.
  *
- * Each returned entry is keyed by UID. When a UID matches multiple requested
- * kinds (e.g. user + firmware), user package metadata wins and
+ * Each returned entry is keyed by AppList UID (launch UID). When a UID matches
+ * multiple requested kinds (e.g. user + firmware), user package metadata wins and
  * `is_user_installed` is true.
  *
- * `packages` is only populated for user-installed UIDs (removable entries).
- * `app` metadata is resolved from AppList on `device_index`, then any other
- * installed firmware. Package names are only used when there is no AppList
- * registration for that UID.
+ * For `RETRO_EKA2L1_APP_KIND_USER`, `packages` lists removable registry entries
+ * bound to the app (by matching UID or install path). `app.uid` is always the
+ * AppList launch UID; `packages[].uid` is the package-manager UID used for
+ * uninstall.
  *
  * `is_system_app` / `is_user_installed` on `app` reflect the AppList entry;
- * user-installed UIDs always have `is_user_installed == true`.
+ * user-installed entries always have `is_user_installed == true`.
  */
 enum retro_eka2l1_app_kind {
     RETRO_EKA2L1_APP_KIND_SYSTEM   = 1u << 0,
@@ -261,6 +273,7 @@ enum retro_eka2l1_install_error {
     RETRO_EKA2L1_INSTALL_FPSX_CORRUPT             = 11,
     RETRO_EKA2L1_INSTALL_ABORTED                  = 50,
     RETRO_EKA2L1_INSTALL_INVALID_PACKAGE          = 51,
+    RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE     = 52,
     RETRO_EKA2L1_INSTALL_NOT_INITIALISED          = 90,
     RETRO_EKA2L1_INSTALL_UNKNOWN                  = 99
 };
@@ -305,10 +318,12 @@ retro_eka2l1_install_rom_ex(const char *rom_path, const char *rpkg_path,
 /* Auto-detect install target:
  *   - directory → N-Gage 2.0 game card folder
  *   - .sis / .sisx / .n-gage / .nge / .app file → user package (.sis on E:, S80 on D:)
- * On success fills `out->packages` with newly-added removable packages. `out->app`
- * is filled from AppList when the game is visible on the active (or another installed)
- * firmware; otherwise a stub entry (uid + package name) is returned so the frontend
- * can show the install result before switching device.
+ * On success fills `out->packages` with newly-added removable packages and
+ * `out->app` from AppList. The core polls every installed firmware until one
+ * yields a non-NULL `app_path` (matching by package UID or install path for
+ * S60v1/v2). That firmware is returned in `out->app.compatible_device`.
+ * If no firmware can launch the game, returns
+ * `RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE` and rolls back the install.
  * `out` may be NULL (error code only). */
 LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
 retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *out);

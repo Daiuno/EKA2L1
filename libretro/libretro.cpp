@@ -296,6 +296,7 @@ RETRO_API void retro_deinit(void) {
         std::lock_guard<std::mutex> guard(st.lock);
         engine_shutdown_game_session(st);
     }
+    clear_extension_caches();
 
     env_cb         = nullptr;
     video_cb       = nullptr;

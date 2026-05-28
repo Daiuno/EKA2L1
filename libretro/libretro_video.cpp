@@ -226,11 +226,11 @@ void on_context_destroy() {
         std::lock_guard<std::mutex> guard(st.lock);
         if (st.graphics_driver) {
             st.graphics_driver->abort();
+            if (st.symsys) {
+                st.symsys->set_graphics_driver(nullptr);
+            }
+            st.graphics_driver.reset();
         }
-        if (st.symsys) {
-            st.symsys->set_graphics_driver(nullptr);
-        }
-        st.graphics_driver.reset();
         st.gl_ready = false;
         eka2l1::drivers::libretro_hw::get_current_framebuffer = nullptr;
     }

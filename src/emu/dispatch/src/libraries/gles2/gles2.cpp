@@ -30,7 +30,8 @@
 namespace eka2l1::dispatch {
     std::string get_es2_extensions(drivers::graphics_driver *driver) {
         std::string original_list = GLES2_STATIC_STRING_EXTENSIONS;
-        if (driver->support_extension(drivers::graphics_driver_extension_anisotrophy_filtering)) {
+        if (driver &&
+            driver->support_extension(drivers::graphics_driver_extension_anisotrophy_filtering)) {
             original_list += "GL_EXT_texture_filter_anisotropic ";
         }
         return original_list;

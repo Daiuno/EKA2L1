@@ -411,12 +411,13 @@ void engine_prepare_shutdown_threads(core_state &st) {
 }
 
 void engine_shutdown_game_session(core_state &st) {
-    if (st.symsys) {
-        st.symsys->set_graphics_driver(nullptr);
-    }
-
     if (st.graphics_driver) {
         st.graphics_driver->abort();
+        // Only detach when a driver was attached — set_graphics_driver(nullptr) on a
+        // fresh dispatcher queries ES extension strings and crashes on a null driver.
+        if (st.symsys) {
+            st.symsys->set_graphics_driver(nullptr);
+        }
     }
 
     st.window.reset();
@@ -437,7 +438,6 @@ void engine_shutdown_game_session(core_state &st) {
 
     shutdown_libretro_audio_globals();
     reset_os_thread_state();
-    clear_extension_caches();
     reset_extension_config_storage();
     eka2l1::log::shutdown_log();
 
