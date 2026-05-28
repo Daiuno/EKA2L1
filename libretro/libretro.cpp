@@ -213,6 +213,40 @@ constexpr const char *kValidExtensions = "sis|sisx|n-gage|nge|app|symbian";
 
 } // namespace
 
+void complete_deferred_game_boot(core_state &st) {
+    if (!st.game_loaded || !st.gl_ready || !st.symsys) {
+        return;
+    }
+
+    const bool was_stage_two_done = st.stage_two_done;
+    const bool needs_boot = !st.stage_two_done
+        || (!st.stage_two_extension_only && !os_thread_is_running());
+    if (!needs_boot) {
+        return;
+    }
+
+    if (!engine_stage_two(st)) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] complete_deferred_game_boot: engine_stage_two failed\n");
+        return;
+    }
+
+    engine_clear_teardown_cooldown();
+
+    if (!was_stage_two_done) {
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] complete_deferred_game_boot: stage two finished\n");
+    } else {
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] complete_deferred_game_boot: restarted runtime workers\n");
+    }
+
+    if (!was_stage_two_done
+        || st.launch_action != core_state::pending_action::none) {
+        execute_pending_action(st);
+    }
+}
+
 core_state &state() {
     static core_state inst;
     return inst;
@@ -291,6 +325,22 @@ RETRO_API void retro_init(void) {
 
 RETRO_API void retro_deinit(void) {
     auto &st = state();
+
+    // retro_unload_game() already tears the session down; avoid a second
+    // stop_os_thread join when the frontend unloads then immediately deinits.
+    if (!st.symsys && !st.stage_one_started && !os_thread_is_running()) {
+        clear_extension_caches();
+        env_cb         = nullptr;
+        video_cb       = nullptr;
+        audio_cb       = nullptr;
+        audio_batch_cb = nullptr;
+        input_poll_cb  = nullptr;
+        input_state_cb = nullptr;
+        log_cb         = nullptr;
+        std::memset(&hw_render, 0, sizeof(hw_render));
+        return;
+    }
+
     engine_prepare_shutdown_threads(st);
     {
         std::lock_guard<std::mutex> guard(st.lock);
@@ -359,6 +409,11 @@ RETRO_API void retro_run(void) {
 
     EKA2L1_LR_TRACE("retro_run #%llu enter", static_cast<unsigned long long>(frame));
 
+    if (poll_pending_environment_shutdown()) {
+        EKA2L1_LR_TRACE("retro_run #%llu: SHUTDOWN delivered", static_cast<unsigned long long>(frame));
+        return;
+    }
+
     bool updated = false;
     if (env_cb && env_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
         EKA2L1_LR_TRACE("retro_run #%llu: options updated", static_cast<unsigned long long>(frame));
@@ -374,15 +429,8 @@ RETRO_API void retro_run(void) {
         st.first_frame = false;
     }
 
-    if (st.game_loaded && st.gl_ready && !st.stage_two_done) {
-        EKA2L1_LR_TRACE("retro_run #%llu: engine_stage_two", static_cast<unsigned long long>(frame));
-        if (engine_stage_two(st)) {
-            EKA2L1_LR_TRACE("retro_run #%llu: execute_pending_action", static_cast<unsigned long long>(frame));
-            execute_pending_action(st);
-            EKA2L1_LR_TRACE("retro_run #%llu: execute_pending_action done", static_cast<unsigned long long>(frame));
-        } else {
-            EKA2L1_LR_TRACE("retro_run #%llu: engine_stage_two FAILED", static_cast<unsigned long long>(frame));
-        }
+    if (st.game_loaded && st.gl_ready) {
+        complete_deferred_game_boot(st);
     }
 
     EKA2L1_LR_TRACE("retro_run #%llu: poll_input", static_cast<unsigned long long>(frame));
@@ -417,6 +465,21 @@ RETRO_API void retro_cheat_set(unsigned /*index*/, bool /*enabled*/, const char 
 
 RETRO_API bool retro_load_game(const struct retro_game_info *game) {
     auto &st = state();
+
+    if (engine_reload_in_cooldown()) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] retro_load_game blocked — teardown cooldown active\n");
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> guard(st.lock);
+        st.load_generation.fetch_add(1ULL, std::memory_order_acq_rel);
+        st.pending_environment_shutdown.store(false, std::memory_order_release);
+        engine_reset_stale_session_for_reload(st);
+    }
+
+    engine_clear_teardown_cooldown();
 
     // The frontend MAY pass game == nullptr (RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME
     // we advertise in retro_set_environment). In that case we boot the
@@ -470,6 +533,8 @@ RETRO_API bool retro_load_game(const struct retro_game_info *game) {
         // defer the rest of the setup until the first `retro_run` after that.
         st.game_loaded = true;
     }
+
+    complete_deferred_game_boot(st);
 
     return true;
 }

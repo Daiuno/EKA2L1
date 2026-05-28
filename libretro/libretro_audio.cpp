@@ -117,7 +117,9 @@ public:
         playing_.store(false, std::memory_order_release);
         pausing_.store(false, std::memory_order_release);
         cb_ = nullptr;
-        while (in_pull_.load(std::memory_order_acquire) > 0) {
+
+        int spins = 0;
+        while (in_pull_.load(std::memory_order_acquire) > 0 && ++spins < 10000) {
             std::this_thread::yield();
         }
     }
@@ -778,6 +780,10 @@ void push_output_stream_pcm(eka2l1::drivers::audio_output_stream *stream,
 }
 
 void service_push_feed_drains() {
+    if (os_shutdown_requested()) {
+        return;
+    }
+
     const bool jit = state().jit_cpu_backend;
     std::vector<libretro_output_stream *> snapshot;
     {
@@ -814,14 +820,44 @@ libretro_audio_driver::libretro_audio_driver(std::uint32_t initial_master_volume
 }
 
 libretro_audio_driver::~libretro_audio_driver() {
-    audio_running_.store(false, std::memory_order_release);
-    if (audio_thread_.joinable()) {
+    quiesce_for_shutdown();
+    if (audio_thread_.joinable()
+        && !audio_thread_detached_.load(std::memory_order_acquire)) {
         audio_thread_.join();
     }
     BAE_DriverDeactivated(this);
     std::lock_guard<std::mutex> guard(g_eng.lock);
     g_eng.streams.clear();
     g_eng.pending.clear();
+}
+
+void libretro_audio_driver::force_detach_for_shutdown() {
+    quiesce_for_shutdown();
+    if (audio_thread_.joinable()
+        && !audio_thread_detached_.load(std::memory_order_acquire)) {
+        audio_thread_.detach();
+        audio_thread_detached_.store(true, std::memory_order_release);
+        LOG_WARN(DRIVER_AUD, "[eka2l1-lr-audio] audio thread force-detached");
+    }
+}
+
+void libretro_audio_driver::quiesce_for_shutdown() {
+    audio_running_.store(false, std::memory_order_release);
+
+    std::vector<libretro_output_stream *> snapshot;
+    {
+        std::lock_guard<std::mutex> guard(g_eng.lock);
+        snapshot.reserve(g_eng.streams.size());
+        for (auto *s : g_eng.streams) {
+            snapshot.push_back(static_cast<libretro_output_stream *>(s));
+        }
+    }
+
+    for (auto *s : snapshot) {
+        if (s) {
+            s->prepare_release();
+        }
+    }
 }
 
 std::unique_ptr<eka2l1::drivers::audio_output_stream>
@@ -988,6 +1024,28 @@ void flush_libretro_audio_buffers() {
     g_eng.out_pcm.clear();
     g_eng.dc_l.reset();
     g_eng.dc_r.reset();
+}
+
+void quiesce_libretro_audio_for_shutdown() {
+    auto &st = state();
+    if (!st.audio_driver) {
+        return;
+    }
+
+    auto *drv = static_cast<libretro_audio_driver *>(st.audio_driver.get());
+    drv->quiesce_for_shutdown();
+    flush_libretro_audio_buffers();
+}
+
+void force_detach_libretro_audio_thread() {
+    auto &st = state();
+    if (!st.audio_driver) {
+        return;
+    }
+
+    auto *drv = static_cast<libretro_audio_driver *>(st.audio_driver.get());
+    drv->force_detach_for_shutdown();
+    flush_libretro_audio_buffers();
 }
 
 } // namespace eka2l1::libretro

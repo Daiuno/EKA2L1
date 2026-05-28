@@ -99,6 +99,17 @@ struct core_state {
     bool extension_session_owned = false;
     int  extension_session_refs  = 0;
 
+    // Guest Symbian app launched via retro_load_game / launch_app_in_session.
+    std::atomic<bool> guest_app_running{false};
+    std::uint32_t     guest_app_uid = 0;
+    // Set from the OS thread when the guest app dies abnormally; consumed in
+    // retro_run to tear down workers and signal the frontend (without
+    // RETRO_ENVIRONMENT_SHUTDOWN — that races with reload on ManicEmu).
+    std::atomic<bool> pending_environment_shutdown{false};
+    std::atomic<bool> guest_shutdown_scheduled{false};
+    std::atomic<std::uint64_t> load_generation{0};
+    std::uint64_t               crash_at_load_generation = 0;
+
     std::mutex lock;
 };
 
@@ -117,6 +128,28 @@ core_state &state();
 
 // Drain all pending GL command lists (must run on the libretro main thread).
 std::size_t pump_all_pending_graphics(core_state &st);
+
+// Abort sync GL waiters and drain queued commands. Call on the libretro main
+// thread immediately before joining the Symbian OS thread (see stop_os_thread).
+void prepare_graphics_shutdown_for_os_join(core_state &st);
+
+// Full GL session cleanup on the libretro main thread (screen textures, pump,
+// frontend GL bindings). When gpu_finish is true, also calls glFinish() once
+// (guest-crash path — avoids dangling GPU work on iOS).
+void release_hw_graphics_resources(core_state &st, bool gpu_finish);
+
+// After a worker thread was force-detached, block retro_load_game / stage_one
+// for a short window so the frontend cannot reload while cleanup is still running.
+bool engine_reload_in_cooldown();
+void mark_engine_teardown_cooldown();
+void engine_clear_teardown_cooldown();
+
+// Finish stage two + OS thread once GL is live (also restarts a missing OS thread).
+void complete_deferred_game_boot(core_state &st);
+
+// Drop runtime workers and tear down a stale symsys when retro_unload_game was
+// skipped (e.g. after guest-crash SHUTDOWN).
+void engine_reset_stale_session_for_reload(core_state &st);
 
 // Logging helper (cheap, ASCII-only). Engine LOG_* uses spdlog; this macro is
 // for the libretro glue layer (bootstrap, GL, extension API) before/without

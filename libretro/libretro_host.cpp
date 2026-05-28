@@ -37,11 +37,18 @@ struct os_thread_state {
     std::thread       thread;
     std::atomic<bool> started{false};
     std::atomic<bool> stop_requested{false};
+    std::atomic<bool> exited{false};
     unsigned          loop_counter = 0;
 };
 
 os_thread_state g_os;
 bool            g_os_thread_pause_applied = false;
+
+void reset_os_thread_handle() {
+    g_os.~os_thread_state();
+    new (&g_os) os_thread_state{};
+    g_os_thread_pause_applied = false;
+}
 
 void os_thread_main(core_state *st) {
     eka2l1::common::set_thread_name(kOsThreadName);
@@ -83,11 +90,17 @@ void os_thread_main(core_state *st) {
             break;
         }
 
+        if (g_os.stop_requested.load(std::memory_order_acquire)) {
+            break;
+        }
+
         st->symsys->loop();
 
         // MMF more_buffer must run on this thread — never from the audio thread
         // (JIT/r12l1 deadlocks on kern/MMF locks and SFX go silent).
-        service_push_feed_drains();
+        if (!g_os.stop_requested.load(std::memory_order_acquire)) {
+            service_push_feed_drains();
+        }
 
         if (st->jit_cpu_backend) {
             if ((++g_os.loop_counter % 16U) == 0U) {
@@ -97,6 +110,73 @@ void os_thread_main(core_state *st) {
     }
 
     EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] %s exiting\n", kOsThreadName);
+    g_os.exited.store(true, std::memory_order_release);
+}
+
+enum class os_thread_release_mode {
+    cooperative,
+    immediate,
+};
+
+// Returns true when the OS thread handle was detached instead of joined.
+bool release_os_thread(const os_thread_release_mode mode) {
+    g_os.stop_requested.store(true, std::memory_order_release);
+    if (mode == os_thread_release_mode::cooperative) {
+        g_os.exited.store(false, std::memory_order_release);
+    }
+
+    auto &st = state();
+    engine_request_exit_if_started(st);
+    if (mode == os_thread_release_mode::cooperative) {
+        quiesce_libretro_audio_for_shutdown();
+    }
+
+    prepare_graphics_shutdown_for_os_join(st);
+
+    if (mode == os_thread_release_mode::cooperative) {
+        constexpr auto kPollInterval = std::chrono::milliseconds(4);
+        constexpr auto kMaxWait      = std::chrono::milliseconds(250);
+        const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
+
+        while (!g_os.exited.load(std::memory_order_acquire)) {
+            prepare_graphics_shutdown_for_os_join(st);
+            engine_request_exit_if_started(st);
+
+            if (std::chrono::steady_clock::now() >= deadline) {
+                break;
+            }
+
+            std::this_thread::sleep_for(kPollInterval);
+        }
+    } else if (!g_os.exited.load(std::memory_order_acquire)) {
+        prepare_graphics_shutdown_for_os_join(st);
+    }
+
+    bool detached = false;
+    if (g_os.exited.load(std::memory_order_acquire)) {
+        if (g_os.thread.joinable()) {
+            g_os.thread.join();
+        }
+        if (mode == os_thread_release_mode::immediate) {
+            EKA2L1_LR_LOG(RETRO_LOG_INFO,
+                "[eka2l1-lr] Symbian OS thread exited before force-release\n");
+        }
+    } else if (g_os.thread.joinable()) {
+        g_os.thread.detach();
+        detached = true;
+        if (mode == os_thread_release_mode::cooperative) {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] Symbian OS thread did not exit within 250ms — detaching\n");
+        } else {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] Symbian OS thread force-detached immediately\n");
+        }
+    }
+
+    g_os.started.store(false, std::memory_order_release);
+    g_os.exited.store(true, std::memory_order_release);
+    reset_os_thread_handle();
+    return detached;
 }
 
 } // namespace
@@ -106,12 +186,19 @@ void start_os_thread() {
         return;
     }
 
+    if (engine_reload_in_cooldown()) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] start_os_thread blocked — teardown cooldown active\n");
+        return;
+    }
+
     auto &st = state();
     if (!st.symsys || !st.stage_two_done) {
         return;
     }
 
     g_os.stop_requested.store(false, std::memory_order_release);
+    g_os.exited.store(false, std::memory_order_release);
     g_os.thread = std::thread(os_thread_main, &st);
     g_os.started.store(true, std::memory_order_release);
 
@@ -124,18 +211,29 @@ void stop_os_thread() {
         return;
     }
 
-    g_os.stop_requested.store(true, std::memory_order_release);
-
-    auto &st = state();
-    engine_request_exit_if_started(st);
-
-    if (g_os.thread.joinable()) {
-        g_os.thread.join();
+    if (release_os_thread(os_thread_release_mode::cooperative)) {
+        mark_engine_teardown_cooldown();
     }
 
-    g_os.started.store(false, std::memory_order_release);
-
     EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr] Symbian OS thread stopped\n");
+}
+
+void force_release_os_thread_immediate() {
+    if (!g_os.started.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    (void)release_os_thread(os_thread_release_mode::immediate);
+}
+
+bool os_shutdown_requested() {
+    return g_os.stop_requested.load(std::memory_order_acquire);
+}
+
+void signal_os_thread_shutdown_async() {
+    g_os.stop_requested.store(true, std::memory_order_release);
+    auto &st = state();
+    engine_request_exit_if_started(st);
 }
 
 bool os_thread_is_running() {
@@ -143,11 +241,11 @@ bool os_thread_is_running() {
 }
 
 void reset_os_thread_state() {
-    stop_os_thread();
     reset_emulation_throttle();
     g_os_thread_pause_applied = false;
-    g_os.~os_thread_state();
-    new (&g_os) os_thread_state{};
+    if (g_os.started.load(std::memory_order_acquire)) {
+        stop_os_thread();
+    }
 }
 
 } // namespace eka2l1::libretro

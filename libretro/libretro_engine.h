@@ -4,6 +4,12 @@
 #include "libretro_internal.h"
 
 #include <mutex>
+#include <string>
+
+namespace eka2l1::kernel {
+class process;
+class thread;
+}
 
 namespace eka2l1::libretro {
 
@@ -27,7 +33,17 @@ void engine_teardown_extension_session(core_state &st);
 // request_exit() requires startup(); no-op when stage one stopped early.
 void engine_request_exit_if_started(core_state &st);
 
+// Drop OS/audio runtime workers after a crash detach or before retro_load_game
+// when retro_unload_game was skipped. Clears stage_two_done so stage two can
+// run again.
+void engine_drop_runtime_workers(core_state &st);
+
+// Tear down a stale symsys/session when reloading after guest-crash SHUTDOWN
+// without retro_unload_game. Preserves system_dir/save_dir.
+void engine_reset_stale_session_for_reload(core_state &st);
+
 // Stop Symbian OS thread and request engine exit. Safe without st.lock.
+// stop_os_thread() aborts/pumps GL before join — see prepare_graphics_shutdown_for_os_join.
 void engine_prepare_shutdown_threads(core_state &st);
 
 // Tear down engine + module globals. Call engine_prepare_shutdown_threads()
@@ -50,6 +66,14 @@ void extension_release_engine(core_state &st);
 // Launch an installed app when retro_load_game already owns the session.
 // Does not take core_state::lock (safe from retro_run on the main thread).
 bool launch_app_in_session(std::uint32_t uid);
+
+// Guest-app lifecycle (Symbian process exit / thread kill → frontend shutdown).
+void mark_guest_app_launched(std::uint32_t uid);
+void notify_guest_app_process_exit(eka2l1::kernel::process *pr);
+void notify_guest_thread_killed(eka2l1::kernel::thread *thread,
+    const std::string &category, std::int32_t reason);
+// Returns true when guest crash was handled this frame (frontend should close UI).
+bool poll_pending_environment_shutdown();
 
 // RAII wrapper used by every retro_eka2l1_* entry that touches the engine.
 class extension_engine_guard {

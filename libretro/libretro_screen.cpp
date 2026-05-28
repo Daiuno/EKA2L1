@@ -89,6 +89,37 @@ void ensure_screen_texture_inline(core_state &st, epoc::screen *scr) {
 
 } // namespace
 
+void deinit_all_epoc_screen_graphics(core_state &st) {
+    if (!st.symsys || !st.graphics_driver) {
+        return;
+    }
+
+    auto *kern = st.symsys->get_kernel_system();
+    if (!kern) {
+        return;
+    }
+
+    auto *winserv = reinterpret_cast<window_server *>(kern->get_by_name<service::server>(
+        get_winserv_name_by_epocver(st.symsys->get_symbian_version_use())));
+    if (!winserv) {
+        return;
+    }
+
+    for (epoc::screen *scr = winserv->get_screens(); scr; scr = scr->next) {
+        scr->deinit(st.graphics_driver.get());
+        scr->screen_texture = 0;
+        scr->dsa_texture    = 0;
+    }
+}
+
+void reset_libretro_screen_session_state(core_state &st) {
+    unregister_screen_present_callbacks();
+    g_present_callback_count.store(0, std::memory_order_relaxed);
+    st.fb_width  = 640;
+    st.fb_height = 480;
+    st.first_frame = true;
+}
+
 void unregister_screen_present_callbacks() {
     for (const auto &entry : g_screen_callbacks) {
         if (entry.screen) {

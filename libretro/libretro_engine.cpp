@@ -32,6 +32,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
+#include <chrono>
 #include <sys/stat.h>
 
 extern "C" void eka2l1_lr_log_chunk_adjust(const char *process_name,
@@ -120,7 +122,49 @@ void reset_extension_config_storage() {
     new (&cfg) eka2l1::config::state{};
 }
 
+namespace {
+
+std::atomic<std::uint64_t> g_teardown_cooldown_until_ns{0};
+
+constexpr std::uint64_t kTeardownCooldownNs = 1'000'000'000ULL;
+
+std::uint64_t monotonic_ns() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+} // namespace
+
+bool engine_reload_in_cooldown() {
+    const std::uint64_t until =
+        g_teardown_cooldown_until_ns.load(std::memory_order_acquire);
+    if (until == 0) {
+        return false;
+    }
+
+    return monotonic_ns() < until;
+}
+
+void mark_engine_teardown_cooldown() {
+    g_teardown_cooldown_until_ns.store(monotonic_ns() + kTeardownCooldownNs,
+        std::memory_order_release);
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] engine reload blocked for 1s after teardown\n");
+}
+
+void engine_clear_teardown_cooldown() {
+    g_teardown_cooldown_until_ns.store(0, std::memory_order_release);
+}
+
 bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
+    if (engine_reload_in_cooldown()) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] engine_stage_one blocked — teardown cooldown active\n");
+        return false;
+    }
+
     eka2l1::log::setup_log(nullptr);
     eka2l1::log::attach_libretro_log_sink(forward_core_log_to_frontend,
                                           st.system_dir.empty()
@@ -275,6 +319,7 @@ void register_kernel_debug_callbacks(core_state &st) {
                 local_data ? local_data->trap_handler.ptr_address() : 0,
                 thread ? thread->get_leave_depth() : 0,
                 thread ? thread->last_syscall() : 0);
+            notify_guest_thread_killed(thread, category, reason);
         });
         kern->register_ipc_send_callback([](const std::string &server_name, const int ord,
             const ipc_arg &args, const address reqsts_addr, kernel::thread *sender) {
@@ -317,8 +362,16 @@ bool engine_mount_z_and_packages(core_state &st) {
 }
 
 bool engine_start_runtime_threads(core_state &st) {
-    if (st.audio_driver && !st.stage_two_extension_only) {
+    if (st.audio_driver && !st.stage_two_extension_only && os_thread_is_running()) {
         return true;
+    }
+
+    if (st.audio_driver) {
+        if (st.symsys) {
+            st.symsys->set_audio_driver(nullptr);
+        }
+        st.audio_driver.reset();
+        st.sensor_driver.reset();
     }
 
     st.audio_driver = std::make_unique<libretro_audio_driver>(
@@ -370,6 +423,12 @@ bool engine_stage_two(core_state &st, const bool extension_only) {
             apply_options_to_runtime(st);
             return engine_start_runtime_threads(st);
         }
+        if (!extension_only && !os_thread_is_running()) {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] stage two complete but OS thread absent — "
+                "restarting runtime workers\n");
+            return engine_start_runtime_threads(st);
+        }
         return true;
     }
 
@@ -400,19 +459,249 @@ bool engine_stage_two(core_state &st, const bool extension_only) {
 
 void engine_request_exit_if_started(core_state &st) {
     if (st.symsys && st.stage_one_started) {
+        st.symsys->prepare_reschedule();
         st.symsys->request_exit();
     }
+}
+
+void engine_drop_runtime_workers(core_state &st) {
+    if (st.symsys) {
+        st.symsys->set_audio_driver(nullptr);
+        st.symsys->set_sensor_driver(nullptr);
+    }
+    st.audio_driver.reset();
+    st.sensor_driver.reset();
+    st.stage_two_done = false;
+    st.stage_two_extension_only = false;
+    st.guest_app_running.store(false, std::memory_order_release);
+    st.guest_app_uid = 0;
+    st.guest_shutdown_scheduled.store(false, std::memory_order_release);
+    st.pending_environment_shutdown.store(false, std::memory_order_release);
+}
+
+void engine_reset_stale_session_for_reload(core_state &st) {
+    engine_drop_runtime_workers(st);
+
+    if (!st.symsys && !st.stage_one_started) {
+        return;
+    }
+
+    EKA2L1_LR_LOG(RETRO_LOG_WARN,
+        "[eka2l1-lr] tearing down stale engine session before reload "
+        "(retro_unload_game was skipped)\n");
+
+    engine_prepare_shutdown_threads(st);
+
+    const std::string system_dir = st.system_dir;
+    const std::string save_dir   = st.save_dir;
+
+    if (st.graphics_driver) {
+        if (st.gl_ready) {
+            release_hw_graphics_resources(st, false);
+        } else {
+            st.graphics_driver->abort();
+        }
+        if (st.symsys) {
+            st.symsys->set_graphics_driver(nullptr);
+        }
+    }
+
+    st.window.reset();
+    if (st.symsys) {
+        st.symsys->set_audio_driver(nullptr);
+    }
+    st.app_settings.reset();
+    st.symsys.reset();
+    st.config = nullptr;
+    st.graphics_driver.reset();
+    reset_libretro_screen_session_state(st);
+
+    st.stage_one_started = false;
+    st.game_loaded       = false;
+    st.gl_ready          = false;
+    st.first_frame       = true;
+    st.jit_cpu_backend   = false;
+
+    st.system_dir = system_dir;
+    st.save_dir   = save_dir;
+}
+
+namespace {
+
+bool is_abnormal_guest_exit(const kernel::process *pr) {
+    if (!pr) {
+        return false;
+    }
+
+    using kernel::entity_exit_type;
+    const auto type = pr->get_exit_type();
+    if (type == entity_exit_type::panic) {
+        return true;
+    }
+
+    if (type == entity_exit_type::kill) {
+        const std::string category = common::ucs2_to_utf8(pr->get_exit_category());
+        return category.empty() || category == "None";
+    }
+
+    return false;
+}
+
+bool is_abnormal_thread_kill(kernel::thread *thread) {
+    if (!thread) {
+        return false;
+    }
+
+    using kernel::entity_exit_type;
+    const auto type = thread->get_exit_type();
+    return type == entity_exit_type::panic || type == entity_exit_type::kill;
+}
+
+bool guest_process_matches(const core_state &st, kernel::process *pr) {
+    if (!pr || !st.guest_app_running.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    return st.guest_app_uid != 0 && pr->get_uid() == st.guest_app_uid;
+}
+
+void schedule_guest_app_shutdown(const char *trigger) {
+    auto &st = state();
+    bool expected = false;
+    if (!st.guest_shutdown_scheduled.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    st.guest_app_running.store(false, std::memory_order_release);
+
+    st.crash_at_load_generation =
+        st.load_generation.load(std::memory_order_acquire);
+    signal_os_thread_shutdown_async();
+
+    st.pending_environment_shutdown.store(true, std::memory_order_release);
+
+    EKA2L1_LR_LOG(RETRO_LOG_WARN,
+        "[eka2l1-lr] guest app fatal (%s) — scheduling guest crash handling\n",
+        trigger ? trigger : "unknown");
+
+    if (eka2l1::libretro::log_cb) {
+        eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+    }
+}
+
+void force_immediate_worker_teardown(core_state &st) {
+    EKA2L1_LR_LOG(RETRO_LOG_WARN,
+        "[eka2l1-lr] guest crash: force-releasing OS/audio workers on main thread\n");
+
+    engine_request_exit_if_started(st);
+    if (st.gl_ready) {
+        release_hw_graphics_resources(st, true);
+        if (st.symsys) {
+            st.symsys->set_graphics_driver(nullptr);
+        }
+        reset_libretro_screen_session_state(st);
+    } else {
+        prepare_graphics_shutdown_for_os_join(st);
+    }
+    force_detach_libretro_audio_thread();
+    force_release_os_thread_immediate();
+    engine_drop_runtime_workers(st);
+    mark_engine_teardown_cooldown();
+}
+
+} // namespace
+
+void mark_guest_app_launched(const std::uint32_t uid) {
+    auto &st = state();
+    st.guest_app_uid = uid;
+    st.guest_app_running.store(true, std::memory_order_release);
+    st.guest_shutdown_scheduled.store(false, std::memory_order_release);
+    st.pending_environment_shutdown.store(false, std::memory_order_release);
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] guest app session started uid=0x%08X\n", uid);
+}
+
+void notify_guest_app_process_exit(kernel::process *pr) {
+    if (!pr) {
+        return;
+    }
+
+    EKA2L1_LR_LOG(RETRO_LOG_WARN,
+        "[eka2l1-lr] app process exited: name=\"%s\" uid=0x%08X type=%d reason=%d category=\"%s\"\n",
+        pr->name().c_str(), pr->get_uid(), static_cast<int>(pr->get_exit_type()),
+        pr->get_exit_reason(), common::ucs2_to_utf8(pr->get_exit_category()).c_str());
+
+    auto &st = state();
+    if (!guest_process_matches(st, pr)) {
+        return;
+    }
+
+    if (!is_abnormal_guest_exit(pr)) {
+        st.guest_app_running.store(false, std::memory_order_release);
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] guest app exited normally — Symbian shell stays up\n");
+        return;
+    }
+
+    schedule_guest_app_shutdown("process exit");
+}
+
+void notify_guest_thread_killed(kernel::thread *thread, const std::string &category,
+    const std::int32_t reason) {
+    (void)category;
+    (void)reason;
+
+    if (!thread || !is_abnormal_thread_kill(thread)) {
+        return;
+    }
+
+    if (!guest_process_matches(state(), thread->owning_process())) {
+        return;
+    }
+
+    schedule_guest_app_shutdown("thread kill");
+}
+
+bool poll_pending_environment_shutdown() {
+    auto &st = state();
+    if (!st.pending_environment_shutdown.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    st.pending_environment_shutdown.store(false, std::memory_order_release);
+
+    if (st.load_generation.load(std::memory_order_acquire)
+        != st.crash_at_load_generation) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] discarding stale guest-crash teardown — "
+            "a newer retro_load_game already started\n");
+        return false;
+    }
+
+    force_immediate_worker_teardown(st);
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] retro_run: guest crash handled\n");
+
+    return true;
 }
 
 void engine_prepare_shutdown_threads(core_state &st) {
     unregister_screen_present_callbacks();
     engine_request_exit_if_started(st);
-    stop_os_thread();
+    if (os_thread_is_running()) {
+        stop_os_thread();
+    }
 }
 
 void engine_shutdown_game_session(core_state &st) {
     if (st.graphics_driver) {
-        st.graphics_driver->abort();
+        if (st.gl_ready) {
+            release_hw_graphics_resources(st, false);
+        } else {
+            st.graphics_driver->abort();
+        }
         // Only detach when a driver was attached — set_graphics_driver(nullptr) on a
         // fresh dispatcher queries ES extension strings and crashes on a null driver.
         if (st.symsys) {
@@ -435,6 +724,7 @@ void engine_shutdown_game_session(core_state &st) {
 
     st.audio_driver.reset();
     st.graphics_driver.reset();
+    reset_libretro_screen_session_state(st);
 
     shutdown_libretro_audio_globals();
     reset_os_thread_state();
@@ -456,6 +746,10 @@ void engine_shutdown_game_session(core_state &st) {
     st.jit_cpu_backend = false;
     st.extension_session_owned = false;
     st.extension_session_refs = 0;
+    st.guest_app_running.store(false, std::memory_order_release);
+    st.guest_app_uid = 0;
+    st.pending_environment_shutdown.store(false, std::memory_order_release);
+    st.guest_shutdown_scheduled.store(false, std::memory_order_release);
 }
 
 void engine_teardown_extension_session(core_state &st) {
@@ -549,17 +843,6 @@ applist_server *resolve_applist(core_state &st) {
     return reinterpret_cast<applist_server *>(kern->get_by_name<service::server>(sv_name));
 }
 
-void log_process_exit(kernel::process *pr) {
-    if (!pr) {
-        return;
-    }
-
-    EKA2L1_LR_LOG(RETRO_LOG_WARN,
-        "[eka2l1-lr] app process exited: name=\"%s\" uid=0x%08X type=%d reason=%d category=\"%s\"\n",
-        pr->name().c_str(), pr->get_uid(), static_cast<int>(pr->get_exit_type()),
-        pr->get_exit_reason(), common::ucs2_to_utf8(pr->get_exit_category()).c_str());
-}
-
 } // namespace
 
 bool launch_app_in_session(std::uint32_t uid) {
@@ -590,12 +873,16 @@ bool launch_app_in_session(std::uint32_t uid) {
         kern->lock();
     }
 
-    const bool ok = alserv->launch_app(*reg, cmd, nullptr, log_process_exit);
+    const bool ok = alserv->launch_app(*reg, cmd, nullptr, notify_guest_app_process_exit);
 
     if (kern) {
         kern->unlock();
     }
     EKA2L1_LR_TRACE("launch_app_in_session: leave ok=%d", ok ? 1 : 0);
+
+    if (ok) {
+        mark_guest_app_launched(uid);
+    }
 
     return ok;
 }

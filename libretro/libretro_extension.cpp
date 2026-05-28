@@ -2292,11 +2292,7 @@ LIBRETRO_EKA2L1_API bool retro_eka2l1_launch_app(uint32_t uid) {
     auto *kern = st.symsys->get_kernel_system();
     if (kern) kern->lock();
     const bool ok = alserv->launch_app(*reg, cmd, /*thread_id=*/nullptr, [](auto *pr) {
-        if (!pr) return;
-        EKA2L1_LR_LOG(RETRO_LOG_WARN,
-            "[eka2l1-lr] app process exited: name=\"%s\" uid=0x%08X type=%d reason=%d category=\"%s\"\n",
-            pr->name().c_str(), pr->get_uid(), static_cast<int>(pr->get_exit_type()),
-            pr->get_exit_reason(), ::eka2l1::common::ucs2_to_utf8(pr->get_exit_category()).c_str());
+        ::eka2l1::libretro::notify_guest_app_process_exit(pr);
     });
     if (kern) kern->unlock();
 
@@ -2305,6 +2301,7 @@ LIBRETRO_EKA2L1_API bool retro_eka2l1_launch_app(uint32_t uid) {
     if (ok) {
         st.extension_session_owned = false;
         st.extension_session_refs = 0;
+        ::eka2l1::libretro::mark_guest_app_launched(uid);
     }
     return ok;
 }

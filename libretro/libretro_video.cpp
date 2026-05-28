@@ -135,6 +135,65 @@ std::size_t pump_all_pending_graphics(core_state &st) {
     return total;
 }
 
+void prepare_graphics_shutdown_for_os_join(core_state &st) {
+    if (!st.graphics_driver) {
+        return;
+    }
+
+    // Unblock OS-thread sync ITC (create_bitmap, etc.) that waits on cond_.
+    st.graphics_driver->abort();
+
+    // Finish in-flight lists while the frontend GL context is still current.
+    if (!st.gl_ready) {
+        return;
+    }
+
+    auto *ogl_drv = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(
+        st.graphics_driver.get());
+    if (ogl_drv) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
+    }
+
+    if (st.symsys) {
+        deinit_all_epoc_screen_graphics(st);
+    }
+
+    pump_all_pending_graphics(st);
+
+    if (ogl_drv) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
+    }
+}
+
+void reset_frontend_gl_binding_state(core_state &st) {
+    if (!st.gl_ready) {
+        return;
+    }
+
+    refresh_hw_framebuffer_binding();
+    glViewport(0, 0,
+        static_cast<GLsizei>(st.fb_width), static_cast<GLsizei>(st.fb_height));
+    glUseProgram(0);
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, 0);
+}
+
+void release_hw_graphics_resources(core_state &st, const bool gpu_finish) {
+    if (!st.graphics_driver || !st.gl_ready) {
+        return;
+    }
+
+    prepare_graphics_shutdown_for_os_join(st);
+    reset_frontend_gl_binding_state(st);
+
+    if (gpu_finish) {
+        glFinish();
+    }
+}
+
 bool init_hw_render() {
     if (!env_cb) {
         return false;
@@ -165,6 +224,10 @@ void on_context_reset() {
     EKA2L1_LR_TRACE("on_context_reset: enter (main thread)");
     {
         std::lock_guard<std::mutex> guard(st.lock);
+
+        if (st.graphics_driver && st.gl_ready) {
+            release_hw_graphics_resources(st, false);
+        }
 
         if (!load_gles_glads()) {
             st.gl_ready = false;
@@ -207,30 +270,34 @@ void on_context_reset() {
 
         st.gl_ready = true;
         log_libretro_shader_paths_once();
-
-        if (st.symsys && st.stage_two_done) {
-            register_screen_present_callbacks(st.symsys.get());
-            start_os_thread();
-        }
     }
+
+    complete_deferred_game_boot(st);
     EKA2L1_LR_TRACE("on_context_reset: leave gl_ready=1");
 }
 
 void on_context_destroy() {
     auto &st = state();
-    EKA2L1_LR_TRACE("on_context_destroy: enter");
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] GL context destroyed (game_loaded=%d) — stopping Symbian OS thread\n",
+        st.game_loaded ? 1 : 0);
 
     stop_os_thread();
 
     {
         std::lock_guard<std::mutex> guard(st.lock);
         if (st.graphics_driver) {
-            st.graphics_driver->abort();
+            if (st.gl_ready) {
+                release_hw_graphics_resources(st, false);
+            } else {
+                st.graphics_driver->abort();
+            }
             if (st.symsys) {
                 st.symsys->set_graphics_driver(nullptr);
             }
             st.graphics_driver.reset();
         }
+        reset_libretro_screen_session_state(st);
         st.gl_ready = false;
         eka2l1::drivers::libretro_hw::get_current_framebuffer = nullptr;
     }
@@ -275,15 +342,7 @@ void render_frame() {
     // frame on iOS GLES because it serialises the entire GPU pipeline.
     // RetroArch already handles framebuffer ownership transitions; an
     // implicit driver flush at video_cb is sufficient.
-    refresh_hw_framebuffer_binding();
-    glViewport(0, 0,
-        static_cast<GLsizei>(st.fb_width), static_cast<GLsizei>(st.fb_height));
-    glUseProgram(0);
-    glBindVertexArray(0);
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    reset_frontend_gl_binding_state(st);
 
     video_cb(RETRO_HW_FRAME_BUFFER_VALID, st.fb_width, st.fb_height, 0);
 }
