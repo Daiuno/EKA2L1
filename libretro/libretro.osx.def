@@ -31,6 +31,7 @@ _retro_eka2l1_get_devices
 _retro_eka2l1_get_current_device
 _retro_eka2l1_set_current_device
 _retro_eka2l1_rescan_devices
+_retro_eka2l1_uninstall_rom
 _retro_eka2l1_get_games
 _retro_eka2l1_uninstall_package
 _retro_eka2l1_rom_needs_rpkg

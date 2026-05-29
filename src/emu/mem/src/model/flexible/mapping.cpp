@@ -34,6 +34,10 @@ namespace eka2l1::mem::flexible {
     }
 
     mapping::~mapping() {
+        if (!owner_) {
+            return;
+        }
+
         // Unmap all memory mapped
         unmap(0, occupied_);
 

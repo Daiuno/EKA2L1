@@ -126,6 +126,25 @@ screen_size_px fallback_device_screen_size(const ::eka2l1::device &dvc) {
     return {176, 208};
 }
 
+const ::eka2l1::device *find_device_by_firmware_code(::eka2l1::device_manager *mngr,
+    const char *code, std::size_t *out_index) {
+    if (!mngr || !code || !code[0]) {
+        return nullptr;
+    }
+
+    auto &devs = mngr->get_devices();
+    for (std::size_t i = 0; i < devs.size(); ++i) {
+        if (::eka2l1::common::compare_ignore_case(code, devs[i].firmware_code.c_str()) == 0) {
+            if (out_index) {
+                *out_index = i;
+            }
+            return &devs[i];
+        }
+    }
+
+    return nullptr;
+}
+
 struct symbian_version_info {
     std::uint8_t os_major = 0;
     std::uint8_t os_minor = 0;
@@ -1999,6 +2018,7 @@ using ::eka2l1::libretro::find_newest_user_app_uid;
 using ::eka2l1::libretro::map_dev_err;
 using ::eka2l1::libretro::read_device_default_screen;
 using ::eka2l1::libretro::apply_symbian_version_to_entry;
+using ::eka2l1::libretro::find_device_by_firmware_code;
 using ::eka2l1::libretro::decode_app_icon_png;
 using ::eka2l1::libretro::fill_packages_for_uid;
 using ::eka2l1::libretro::parse_sis_install_metadata;
@@ -2175,6 +2195,87 @@ LIBRETRO_EKA2L1_API void retro_eka2l1_rescan_devices(void) {
     if (st.symsys) {
         st.symsys->rescan_devices(::drive_z);
     }
+}
+
+LIBRETRO_EKA2L1_API bool retro_eka2l1_uninstall_rom(const char *firmware_code) {
+    if (!firmware_code || !firmware_code[0]) {
+        return false;
+    }
+
+    ::eka2l1::libretro::extension_engine_guard guard(
+        ::eka2l1::libretro::ENGINE_NEED_STAGE_ONE);
+    if (!guard.ok()) {
+        return false;
+    }
+
+    auto &st = ::eka2l1::libretro::state();
+    if (st.game_loaded || !st.symsys || !st.config) {
+        return false;
+    }
+
+    auto *mngr = st.symsys->get_device_manager();
+    if (!mngr) {
+        return false;
+    }
+
+    std::size_t device_index = 0;
+    const ::eka2l1::device *dvc =
+        find_device_by_firmware_code(mngr, firmware_code, &device_index);
+    if (!dvc) {
+        return false;
+    }
+
+    const std::string &canonical_code = dvc->firmware_code;
+    const std::string code_lower = ::eka2l1::common::lowercase_string(canonical_code);
+    const std::string &storage = st.config->storage;
+
+    const std::string z_path =
+        ::eka2l1::add_path(storage, ::eka2l1::add_path("drives/z", code_lower + "/"));
+    const std::string rom_path =
+        ::eka2l1::add_path(storage, ::eka2l1::add_path("roms", code_lower + "/"));
+
+    if (::eka2l1::common::exists(z_path) &&
+        !::eka2l1::common::delete_folder(z_path)) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] uninstall_rom: failed to remove Z: firmware tree at %s\n",
+            z_path.c_str());
+        return false;
+    }
+
+    if (::eka2l1::common::exists(rom_path) &&
+        !::eka2l1::common::delete_folder(rom_path)) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] uninstall_rom: failed to remove ROM folder at %s\n",
+            rom_path.c_str());
+        return false;
+    }
+
+    const std::size_t deleted_index = device_index;
+    const std::uint8_t prev_config_device = st.config->device;
+
+    if (!mngr->delete_device(canonical_code)) {
+        return false;
+    }
+
+    if (mngr->get_devices().empty()) {
+        st.config->device = 0;
+    } else if (prev_config_device > deleted_index) {
+        st.config->device = static_cast<std::uint8_t>(prev_config_device - 1);
+    } else if (prev_config_device == deleted_index) {
+        const std::int32_t cur = mngr->get_current_index();
+        st.config->device = (cur >= 0)
+            ? static_cast<std::uint8_t>(cur)
+            : static_cast<std::uint8_t>(mngr->get_devices().size() - 1);
+    }
+
+    st.config->serialize();
+
+    if (!mngr->get_devices().empty()) {
+        mngr->set_current(st.config->device);
+        st.symsys->set_device(st.config->device);
+    }
+
+    return true;
 }
 
 // ---- Games ---------------------------------------------------------------

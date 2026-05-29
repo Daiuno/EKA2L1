@@ -75,7 +75,7 @@ extern "C" {
  * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
  * returned integer.
  */
-#define RETRO_EKA2L1_EXTENSION_VERSION 11
+#define RETRO_EKA2L1_EXTENSION_VERSION 12
 
 LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
 
@@ -157,6 +157,18 @@ LIBRETRO_EKA2L1_API bool retro_eka2l1_set_current_device(uint32_t index, bool pe
  * via `retro_eka2l1_install_rom_ex`).
  */
 LIBRETRO_EKA2L1_API void retro_eka2l1_rescan_devices(void);
+
+/* Uninstalls the firmware identified by `firmware_code` (e.g. "RM-356").
+ * Matching is case-insensitive. Deletes `<storage>/drives/z/{code}/` and
+ * `<storage>/roms/{code}/`, then removes the entry from `devices.yml`.
+ *
+ * Returns false if the engine is not initialised, `retro_load_game` is active,
+ * the firmware is not installed, or a filesystem delete failed.
+ *
+ * Does not remove shared `drives/c/` or `drives/e/` content written by VPL
+ * installs; uninstall user games with `retro_eka2l1_uninstall_package` first.
+ */
+LIBRETRO_EKA2L1_API bool retro_eka2l1_uninstall_rom(const char *firmware_code);
 
 /* ===========================================================================
  * Apps (launchable applications from the AppList server)

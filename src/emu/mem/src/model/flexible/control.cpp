@@ -36,8 +36,10 @@ namespace eka2l1::mem::flexible {
     }
 
     control_flexible::~control_flexible() {
-        kern_addr_space_.reset();
+        // Destroy chunks (and their fixed_mapping_ → kern_addr_space mappings) before
+        // tearing down kern_addr_space_. Reversing this order crashes in mapping::~mapping.
         chunk_mngr_.reset();
+        kern_addr_space_.reset();
     }
 
     mmu_base *control_flexible::get_or_create_mmu(arm::core *cc) {
