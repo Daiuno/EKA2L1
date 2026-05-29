@@ -30,6 +30,7 @@
 #include <loader/nvg.h>
 #include <loader/sis.h>
 #include <loader/sis_fields.h>
+#include <loader/sis_old.h>
 #include <loader/svgb.h>
 #include <package/manager.h>
 #include <package/registry.h>
@@ -771,29 +772,140 @@ std::uint32_t find_newest_user_app_uid(::eka2l1::libretro::core_state &st) {
     return best;
 }
 
-std::uint32_t find_primary_new_package_uid(const std::set<package_key> &before,
-                                           ::eka2l1::manager::packages *pkgs) {
-    if (!pkgs) {
-        return 0;
+bool device_eligible_for_new_sis_binding(const ::eka2l1::device &dvc) {
+    return !is_epocver_eka1(dvc.ver);
+}
+
+bool device_eligible_for_old_sis_binding(const ::eka2l1::device &dvc) {
+    return is_epocver_eka1(dvc.ver);
+}
+
+bool has_firmware_matching_sis_type(const std::vector<::eka2l1::device> &devices, bool is_new_sis) {
+    for (const auto &dvc : devices) {
+        if (is_new_sis ? device_eligible_for_new_sis_binding(dvc)
+                       : device_eligible_for_old_sis_binding(dvc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void restore_saved_device_index(::eka2l1::system *symsys, std::uint8_t saved_device,
+                                std::size_t device_count) {
+    if (symsys && saved_device < device_count) {
+        symsys->set_device(saved_device);
+    }
+}
+
+std::u16string normalize_symbian_path_for_match(std::u16string path) {
+    if (path.empty()) {
+        return path;
+    }
+    path = ::eka2l1::common::lowercase_ucs2_string(path);
+    if (path[0] == u'!') {
+        path[0] = u'e';
+    }
+    for (char16_t &ch : path) {
+        if (ch == u'/') {
+            ch = u'\\';
+        }
+    }
+    while (!path.empty()) {
+        const char16_t last = path.back();
+        if (last == u'\\' || last == u'/') {
+            path.pop_back();
+        } else {
+            break;
+        }
+    }
+    return path;
+}
+
+void collect_old_sis_file_records(const ::eka2l1::loader::sis_old_block &block,
+                                  std::vector<const ::eka2l1::loader::sis_old_file *> &files) {
+    const auto scan_records =
+        [&](const std::vector<std::unique_ptr<::eka2l1::loader::sis_old_file_record>> &records) {
+            for (const auto &rec : records) {
+                if (!rec) {
+                    continue;
+                }
+                switch (rec->file_record_type) {
+                case ::eka2l1::loader::file_record_type_simple_file:
+                case ::eka2l1::loader::file_record_type_multiple_lang_file:
+                    files.push_back(static_cast<const ::eka2l1::loader::sis_old_file *>(rec.get()));
+                    break;
+                case ::eka2l1::loader::file_record_type_block:
+                    collect_old_sis_file_records(
+                        static_cast<const ::eka2l1::loader::sis_old_block &>(*rec), files);
+                    break;
+                default:
+                    break;
+                }
+            }
+        };
+
+    scan_records(block.true_commands);
+    scan_records(block.false_commands);
+}
+
+bool ends_with_ucs2_ci(const std::u16string &value, const char16_t *suffix) {
+    if (!suffix) {
+        return false;
+    }
+    const std::u16string lower = ::eka2l1::common::lowercase_ucs2_string(value);
+    const std::u16string suffix_lower =
+        ::eka2l1::common::lowercase_ucs2_string(std::u16string(suffix));
+    if (lower.size() < suffix_lower.size()) {
+        return false;
+    }
+    return lower.compare(lower.size() - suffix_lower.size(), suffix_lower.size(), suffix_lower) == 0;
+}
+
+std::u16string extract_old_sis_launch_hint(const ::eka2l1::loader::sis_old &sold) {
+    std::vector<const ::eka2l1::loader::sis_old_file *> files;
+    collect_old_sis_file_records(sold.root_block, files);
+
+    const ::eka2l1::loader::sis_old_file *best_app = nullptr;
+    const ::eka2l1::loader::sis_old_file *best_exe = nullptr;
+    for (const ::eka2l1::loader::sis_old_file *file : files) {
+        if (!file || file->dest.empty()) {
+            continue;
+        }
+        if (ends_with_ucs2_ci(file->dest, u".app")) {
+            best_app = file;
+            break;
+        }
+        if (file->file_type == static_cast<std::uint32_t>(::eka2l1::loader::sis_old_file_type::run) ||
+            ends_with_ucs2_ci(file->dest, u".exe")) {
+            best_exe = file;
+        }
     }
 
-    std::uint32_t fallback_uid = 0;
-    for (const auto &[uid_key, pkg] : *pkgs) {
-        if (!pkg.is_removable) {
-            continue;
-        }
-        const package_key key{pkg.uid, pkg.index};
-        if (before.find(key) != before.end()) {
-            continue;
-        }
-        if (pkg.index == 0) {
-            return pkg.uid;
-        }
-        if (fallback_uid == 0) {
-            fallback_uid = pkg.uid;
-        }
+    const ::eka2l1::loader::sis_old_file *pick = best_app ? best_app : best_exe;
+    if (!pick) {
+        return {};
     }
-    return fallback_uid;
+
+    std::u16string hint = pick->dest;
+    if (!hint.empty() && hint[0] == u'!') {
+        hint[0] = u'e';
+    }
+    return hint;
+}
+
+bool parse_old_sis_install_identity(const std::string &path, std::uint32_t &package_uid,
+                                    std::u16string &launch_hint) {
+    package_uid = 0;
+    launch_hint.clear();
+
+    const std::optional<::eka2l1::loader::sis_old> sold = ::eka2l1::loader::parse_sis_old(path);
+    if (!sold) {
+        return false;
+    }
+
+    package_uid = sold->header.uid1;
+    launch_hint = extract_old_sis_launch_hint(*sold);
+    return package_uid != 0;
 }
 
 bool fill_app_entry_for_uid(::eka2l1::libretro::core_state &st, std::uint32_t uid,
@@ -918,31 +1030,43 @@ bool fill_app_entry_for_uid_across_devices(::eka2l1::libretro::core_state &st,
     return false;
 }
 
+std::set<package_key> diff_new_package_keys(const std::set<package_key> &before,
+                                            ::eka2l1::manager::packages *pkgs);
+
+void fill_install_packages_for_keys(::eka2l1::manager::packages *pkgs,
+                                    const std::vector<package_key> &keys,
+                                    install_game_result_cache &cache);
+
 void fill_install_game_packages(const std::set<package_key> &before,
                                 ::eka2l1::manager::packages *pkgs,
                                 install_game_result_cache &cache) {
+    const std::set<package_key> added = diff_new_package_keys(before, pkgs);
+    fill_install_packages_for_keys(pkgs, {added.begin(), added.end()}, cache);
+}
+
+void fill_install_packages_for_keys(::eka2l1::manager::packages *pkgs,
+                                    const std::vector<package_key> &keys,
+                                    install_game_result_cache &cache) {
     cache.packages.clear();
     cache.package_names.clear();
     cache.vendor_names.clear();
     if (!pkgs) {
-        cache.result.packages       = nullptr;
-        cache.result.package_count  = 0;
+        cache.result.packages      = nullptr;
+        cache.result.package_count = 0;
         return;
     }
 
-    for (const auto &[uid_key, pkg] : *pkgs) {
-        if (!pkg.is_removable) {
+    for (const package_key &key : keys) {
+        auto *obj = pkgs->package(static_cast<::eka2l1::manager::uid>(key.first), key.second);
+        if (!obj || !obj->is_removable) {
             continue;
         }
-        const package_key key{pkg.uid, pkg.index};
-        if (before.find(key) != before.end()) {
-            continue;
-        }
-        cache.package_names.push_back(::eka2l1::common::ucs2_to_utf8(pkg.package_name));
-        cache.vendor_names.push_back(::eka2l1::common::ucs2_to_utf8(pkg.vendor_name));
+        cache.package_names.push_back(::eka2l1::common::ucs2_to_utf8(obj->package_name));
+        cache.vendor_names.push_back(::eka2l1::common::ucs2_to_utf8(obj->vendor_name));
+
         retro_eka2l1_install_game_package p{};
-        p.uid          = pkg.uid;
-        p.index        = pkg.index;
+        p.uid          = obj->uid;
+        p.index        = obj->index;
         p.package_name = cache.package_names.back().c_str();
         p.vendor_name  = cache.vendor_names.back().c_str();
         cache.packages.push_back(p);
@@ -1010,7 +1134,7 @@ std::u16string symbian_install_root_key(const std::u16string &path) {
     }
 
     while (!dir.empty()) {
-        const wchar_t last = dir.back();
+        const char16_t last = dir.back();
         if (last == u'\\' || last == u'/') {
             dir.pop_back();
         } else {
@@ -1038,6 +1162,19 @@ bool symbian_install_roots_overlap(const std::u16string &lhs, const std::u16stri
            (b.size() == a.size() || b[a.size()] == u'\\' || b[a.size()] == u'/');
 }
 
+bool symbian_paths_match_for_launch_hint(const std::u16string &app_path,
+                                         const std::u16string &launch_hint) {
+    if (app_path.empty() || launch_hint.empty()) {
+        return false;
+    }
+    const std::u16string normalized_app = normalize_symbian_path_for_match(app_path);
+    const std::u16string normalized_hint = normalize_symbian_path_for_match(launch_hint);
+    if (normalized_app == normalized_hint) {
+        return true;
+    }
+    return symbian_install_roots_overlap(normalized_app, normalized_hint);
+}
+
 bool package_overlaps_app_registry(const ::eka2l1::package::object &pkg,
                                    ::eka2l1::apa_app_registry &reg) {
     const std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
@@ -1061,6 +1198,70 @@ bool app_registry_has_launch_path(::eka2l1::apa_app_registry &reg) {
     const std::string app_path =
         ::eka2l1::common::ucs2_to_utf8(reg.mandatory_info.app_path.to_std_string(nullptr));
     return !is_text_empty(app_path);
+}
+
+std::uint32_t find_app_uid_by_launch_hint(::eka2l1::libretro::core_state &st,
+                                           const std::u16string &launch_hint) {
+    if (launch_hint.empty()) {
+        return 0;
+    }
+
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return 0;
+    }
+
+    for (auto &reg : alserv->get_registerations()) {
+        if (!app_registry_has_launch_path(reg)) {
+            continue;
+        }
+        const std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
+        if (symbian_paths_match_for_launch_hint(app_path, launch_hint)) {
+            return reg.mandatory_info.uid;
+        }
+    }
+    return 0;
+}
+
+std::vector<package_key> collect_old_sis_bind_package_candidates(
+        ::eka2l1::manager::packages *pkgs, const std::set<package_key> &new_packages,
+        std::uint32_t parse_package_uid, const std::u16string &launch_hint) {
+    std::vector<package_key> candidates;
+    if (!new_packages.empty()) {
+        candidates.assign(new_packages.begin(), new_packages.end());
+        return candidates;
+    }
+    if (!pkgs) {
+        if (parse_package_uid != 0) {
+            candidates.push_back({parse_package_uid, 0});
+        }
+        return candidates;
+    }
+
+    for (const auto &[uid_key, pkg] : *pkgs) {
+        if (!pkg.is_removable) {
+            continue;
+        }
+        const package_key key{pkg.uid, pkg.index};
+        if (parse_package_uid != 0 && pkg.uid == parse_package_uid) {
+            candidates.push_back(key);
+            continue;
+        }
+        if (launch_hint.empty()) {
+            continue;
+        }
+        for (const auto &desc : pkg.file_descriptions) {
+            if (symbian_paths_match_for_launch_hint(desc.target, launch_hint)) {
+                candidates.push_back(key);
+                break;
+            }
+        }
+    }
+
+    if (candidates.empty() && parse_package_uid != 0) {
+        candidates.push_back({parse_package_uid, 0});
+    }
+    return candidates;
 }
 
 std::uint32_t find_app_uid_for_package(::eka2l1::libretro::core_state &st,
@@ -1220,47 +1421,116 @@ std::vector<bound_user_game_group> collect_bound_user_game_groups(
     return out;
 }
 
-bool resolve_install_binding_across_devices(::eka2l1::libretro::core_state &st,
-                                            ::eka2l1::manager::packages *pkgs,
-                                            const std::set<package_key> &new_packages,
-                                            install_game_result_cache &cache,
-                                            std::size_t &out_device_index,
-                                            std::uint32_t &out_app_uid) {
+void fill_install_packages_for_uid(::eka2l1::manager::packages *pkgs, std::uint32_t package_uid,
+                                   install_game_result_cache &cache) {
+    std::vector<package_key> keys;
+    if (pkgs) {
+        for (const auto &[uid_key, pkg] : *pkgs) {
+            if (!pkg.is_removable || pkg.uid != package_uid) {
+                continue;
+            }
+            keys.push_back({pkg.uid, pkg.index});
+        }
+    }
+    fill_install_packages_for_keys(pkgs, keys, cache);
+}
+
+bool bind_new_sis_install_result(::eka2l1::libretro::core_state &st, std::uint32_t app_uid,
+                                 std::uint32_t package_uid, install_game_result_cache &cache,
+                                 std::size_t &out_device_index) {
     auto *symsys = st.symsys.get();
-    if (!symsys || !st.config || !pkgs || new_packages.empty()) {
+    if (!symsys || !st.config || app_uid == 0 || package_uid == 0) {
         return false;
     }
 
     auto *dvc = symsys->get_device_manager();
-    if (!dvc || dvc->total() == 0) {
+    auto *pkgs = symsys->get_packages();
+    if (!dvc || !pkgs) {
         return false;
     }
 
+    const auto &devices = dvc->get_devices();
     const std::uint8_t saved_device = static_cast<std::uint8_t>(st.config->device);
-    const std::size_t device_count = dvc->total();
-
-    std::vector<package_key> ordered_new_packages(new_packages.begin(), new_packages.end());
-    std::sort(ordered_new_packages.begin(), ordered_new_packages.end(),
-        [](const package_key &a, const package_key &b) {
-            if (a.first != b.first) {
-                return a.first < b.first;
-            }
-            return a.second < b.second;
-        });
+    const std::size_t device_count = devices.size();
 
     for (std::size_t i = 0; i < device_count; ++i) {
+        if (!device_eligible_for_new_sis_binding(devices[i])) {
+            continue;
+        }
         if (!symsys->set_device(static_cast<std::uint8_t>(i))) {
             continue;
         }
         refresh_applist_registries(st);
 
-        for (const package_key &key : ordered_new_packages) {
-            auto *obj = pkgs->package(static_cast<::eka2l1::manager::uid>(key.first), key.second);
-            if (!obj) {
+        if (!pkgs->package(static_cast<::eka2l1::manager::uid>(package_uid), 0)) {
+            continue;
+        }
+        if (!fill_app_entry_for_uid(st, app_uid, cache)) {
+            continue;
+        }
+        if (is_text_empty(cache.app_path)) {
+            continue;
+        }
+
+        fill_install_packages_for_uid(pkgs, package_uid, cache);
+        if (cache.result.package_count == 0) {
+            continue;
+        }
+
+        cache.result.app.is_user_installed = true;
+        fill_compatible_device_into_install_cache(st, i, cache);
+        out_device_index = i;
+        restore_saved_device_index(symsys, saved_device, device_count);
+        return true;
+    }
+
+    restore_saved_device_index(symsys, saved_device, device_count);
+    return false;
+}
+
+bool bind_old_sis_install_result(::eka2l1::libretro::core_state &st,
+                                 const std::u16string &launch_hint,
+                                 const std::vector<package_key> &package_candidates,
+                                 install_game_result_cache &cache,
+                                 std::size_t &out_device_index, std::uint32_t &out_app_uid) {
+    auto *symsys = st.symsys.get();
+    if (!symsys || !st.config || package_candidates.empty()) {
+        return false;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    auto *pkgs = symsys->get_packages();
+    if (!dvc || !pkgs) {
+        return false;
+    }
+
+    const auto &devices = dvc->get_devices();
+    const std::uint8_t saved_device = static_cast<std::uint8_t>(st.config->device);
+    const std::size_t device_count = devices.size();
+
+    for (std::size_t i = 0; i < device_count; ++i) {
+        if (!device_eligible_for_old_sis_binding(devices[i])) {
+            continue;
+        }
+        if (!symsys->set_device(static_cast<std::uint8_t>(i))) {
+            continue;
+        }
+        refresh_applist_registries(st);
+
+        for (const package_key &candidate : package_candidates) {
+            auto *pkg = pkgs->package(static_cast<::eka2l1::manager::uid>(candidate.first),
+                candidate.second);
+            if (!pkg) {
                 continue;
             }
 
-            const std::uint32_t app_uid = find_app_uid_for_package(st, *obj);
+            std::uint32_t app_uid = 0;
+            if (!launch_hint.empty()) {
+                app_uid = find_app_uid_by_launch_hint(st, launch_hint);
+            }
+            if (app_uid == 0) {
+                app_uid = find_app_uid_for_package(st, *pkg);
+            }
             if (app_uid == 0) {
                 continue;
             }
@@ -1271,21 +1541,21 @@ bool resolve_install_binding_across_devices(::eka2l1::libretro::core_state &st,
                 continue;
             }
 
+            fill_install_packages_for_uid(pkgs, pkg->uid, cache);
+            if (cache.result.package_count == 0) {
+                continue;
+            }
+
             cache.result.app.is_user_installed = true;
             fill_compatible_device_into_install_cache(st, i, cache);
             out_device_index = i;
             out_app_uid = app_uid;
-
-            if (saved_device < device_count) {
-                symsys->set_device(saved_device);
-            }
+            restore_saved_device_index(symsys, saved_device, device_count);
             return true;
         }
     }
 
-    if (saved_device < device_count) {
-        symsys->set_device(saved_device);
-    }
+    restore_saved_device_index(symsys, saved_device, device_count);
     return false;
 }
 
@@ -1427,6 +1697,16 @@ bool package_has_materialized_files(::eka2l1::system *sys, std::uint32_t uid) {
         }
     }
 
+    return false;
+}
+
+bool any_package_keys_have_materialized_files(::eka2l1::system *sys,
+                                              const std::set<package_key> &keys) {
+    for (const package_key &key : keys) {
+        if (package_has_materialized_files(sys, key.first)) {
+            return true;
+        }
+    }
     return false;
 }
 
@@ -1716,7 +1996,6 @@ using ::eka2l1::libretro::fill_app_stub_from_package;
 using ::eka2l1::libretro::fill_install_game_packages;
 using ::eka2l1::libretro::fill_installed_device_result;
 using ::eka2l1::libretro::find_newest_user_app_uid;
-using ::eka2l1::libretro::find_primary_new_package_uid;
 using ::eka2l1::libretro::map_dev_err;
 using ::eka2l1::libretro::read_device_default_screen;
 using ::eka2l1::libretro::apply_symbian_version_to_entry;
@@ -1744,8 +2023,13 @@ using ::eka2l1::libretro::fill_app_entry_for_uid;
 using ::eka2l1::libretro::apply_install_cache_to_game_slot;
 using ::eka2l1::libretro::fill_compatible_device_into_game_slot;
 using ::eka2l1::libretro::fill_packages_for_keys;
-using ::eka2l1::libretro::resolve_install_binding_across_devices;
 using ::eka2l1::libretro::diff_new_package_keys;
+using ::eka2l1::libretro::has_firmware_matching_sis_type;
+using ::eka2l1::libretro::parse_old_sis_install_identity;
+using ::eka2l1::libretro::bind_new_sis_install_result;
+using ::eka2l1::libretro::bind_old_sis_install_result;
+using ::eka2l1::libretro::collect_old_sis_bind_package_candidates;
+using ::eka2l1::libretro::any_package_keys_have_materialized_files;
 using ::eka2l1::libretro::uninstall_new_packages;
 using ::eka2l1::libretro::finalize_game_slot_pointers;
 using ::eka2l1::libretro::install_game_result_cache;
@@ -2242,7 +2526,62 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
         const std::uint32_t expected_uid = payload.primary_uid != 0
             ? payload.primary_uid
             : read_sis_primary_uid(path_str);
-        purge_orphan_package_if_needed(st.symsys.get(), expected_uid);
+        const bool is_new_sis = *sis_ver == ::eka2l1::loader::sis_type_new;
+
+        auto *dvc_mngr = st.symsys ? st.symsys->get_device_manager() : nullptr;
+        if (!dvc_mngr || dvc_mngr->get_devices().empty()) {
+            mapped = RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE;
+            if (out) {
+                out->error = mapped;
+            }
+            return mapped;
+        }
+
+        const auto &devices = dvc_mngr->get_devices();
+        if (!has_firmware_matching_sis_type(devices, is_new_sis)) {
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: no %s firmware profile installed\n",
+                is_new_sis ? "EKA2/new" : "EKA1/legacy");
+            mapped = RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE;
+            if (out) {
+                out->error = mapped;
+            }
+            return mapped;
+        }
+
+        std::uint32_t package_uid = 0;
+        std::uint32_t app_uid = 0;
+        std::u16string launch_hint;
+
+        if (is_new_sis) {
+            package_uid = expected_uid;
+            app_uid = expected_uid;
+            if (package_uid == 0) {
+                mapped = RETRO_EKA2L1_INSTALL_INVALID_PACKAGE;
+                if (out) {
+                    out->error = mapped;
+                }
+                return mapped;
+            }
+        } else if (!parse_old_sis_install_identity(path_str, package_uid, launch_hint)) {
+            mapped = RETRO_EKA2L1_INSTALL_INVALID_PACKAGE;
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: failed to parse legacy SIS identity: %s\n", path);
+            if (out) {
+                out->error = mapped;
+            }
+            return mapped;
+        }
+
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] install_game: plan package_uid=0x%08X app_uid=0x%08X launch_hint=%s\n",
+            package_uid,
+            is_new_sis ? app_uid : 0U,
+            launch_hint.empty()
+                ? "(none)"
+                : ::eka2l1::common::ucs2_to_utf8(launch_hint).c_str());
+
+        purge_orphan_package_if_needed(st.symsys.get(), package_uid);
         bool retried_after_orphan_cleanup = false;
 
         for (;;) {
@@ -2273,81 +2612,92 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
             }
 
             pkgs = st.symsys ? st.symsys->get_packages() : nullptr;
-            fill_install_game_packages(packages_before, pkgs, g_install_game_cache);
+            const std::set<package_key> new_packages =
+                diff_new_package_keys(packages_before, pkgs);
+            const bool fresh_install = !new_packages.empty();
 
-            std::uint32_t installed_uid = find_primary_new_package_uid(packages_before, pkgs);
-            if (installed_uid == 0 && expected_uid != 0) {
-                installed_uid = expected_uid;
+            if (fresh_install) {
+                const bool files_materialized =
+                    any_package_keys_have_materialized_files(st.symsys.get(), new_packages) ||
+                    package_has_materialized_files(st.symsys.get(), package_uid);
+                if (!files_materialized) {
+                    if (!retried_after_orphan_cleanup) {
+                        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                            "[eka2l1-lr] install_game: removing orphan package registry for "
+                            "newly added package(s) (no materialized files on C/D/E) and retrying install\n");
+                        uninstall_new_packages(st.symsys.get(), pkgs, packages_before);
+                        retried_after_orphan_cleanup = true;
+                        continue;
+                    }
+
+                    EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                        "[eka2l1-lr] install_game: newly registered package(s) have no files on "
+                        "Symbian storage (C/D/E) — SIS payload was not extracted\n");
+                    uninstall_new_packages(st.symsys.get(), pkgs, packages_before);
+                    mapped = RETRO_EKA2L1_INSTALL_GENERAL_FAILURE;
+                    g_install_game_cache = {};
+                    g_install_game_cache.result.error = mapped;
+                    if (out) {
+                        *out = g_install_game_cache.result;
+                    }
+                    return mapped;
+                }
             }
 
-            if (g_install_game_cache.result.package_count == 0) {
-                if (expected_uid != 0 && pkgs &&
-                    pkgs->package(static_cast<::eka2l1::manager::uid>(expected_uid), 0) &&
-                    !package_has_materialized_files(st.symsys.get(), expected_uid) &&
-                    !retried_after_orphan_cleanup) {
-                    EKA2L1_LR_LOG(RETRO_LOG_WARN,
-                        "[eka2l1-lr] install_game: removing orphan package registry 0x%08X "
-                        "(no materialized files on C/D/E) and retrying install\n",
-                        expected_uid);
-                    uninstall_package_uid(pkgs, expected_uid);
-                    retried_after_orphan_cleanup = true;
-                    continue;
-                }
+            pkgs = st.symsys ? st.symsys->get_packages() : nullptr;
+            const std::vector<package_key> old_sis_bind_candidates = is_new_sis
+                ? std::vector<package_key>{}
+                : collect_old_sis_bind_package_candidates(pkgs, new_packages, package_uid,
+                    launch_hint);
+            if (!is_new_sis && !old_sis_bind_candidates.empty()) {
+                EKA2L1_LR_LOG(RETRO_LOG_INFO,
+                    "[eka2l1-lr] install_game: old SIS bind candidates=%zu (parsed package_uid=0x%08X, "
+                    "new_packages=%zu)\n",
+                    old_sis_bind_candidates.size(),
+                    package_uid,
+                    new_packages.size());
+            }
 
+            std::size_t compatible_device = 0;
+            std::uint32_t bound_app_uid = app_uid;
+            const bool bound = is_new_sis
+                ? bind_new_sis_install_result(st, app_uid, package_uid, g_install_game_cache,
+                    compatible_device)
+                : bind_old_sis_install_result(st, launch_hint, old_sis_bind_candidates,
+                    g_install_game_cache, compatible_device, bound_app_uid);
+
+            if (bound) {
+                EKA2L1_LR_LOG(RETRO_LOG_INFO,
+                    "[eka2l1-lr] install_game: launch UID 0x%08X ready on device %zu (app_path=%s)\n",
+                    bound_app_uid, compatible_device, g_install_game_cache.app_path.c_str());
+                mapped = RETRO_EKA2L1_INSTALL_OK;
+                break;
+            }
+
+            if (!fresh_install) {
                 mapped = RETRO_EKA2L1_INSTALL_ALREADY_EXIST;
                 g_install_game_cache.result.error = mapped;
                 if (out) {
                     *out = g_install_game_cache.result;
                 }
                 EKA2L1_LR_LOG(RETRO_LOG_WARN,
-                    "[eka2l1-lr] install_game: package already registered (no new package entry)\n");
+                    "[eka2l1-lr] install_game: package already registered but metadata lookup failed\n");
                 return mapped;
             }
 
-            if (installed_uid != 0 &&
-                !package_has_materialized_files(st.symsys.get(), installed_uid)) {
-                EKA2L1_LR_LOG(RETRO_LOG_ERROR,
-                    "[eka2l1-lr] install_game: UID 0x%08X registered but no files were written to "
-                    "Symbian storage (C/D/E) — SIS payload was not extracted\n",
-                    installed_uid);
-                uninstall_new_packages(st.symsys.get(), pkgs, packages_before);
-                mapped = RETRO_EKA2L1_INSTALL_GENERAL_FAILURE;
-                g_install_game_cache = {};
-                g_install_game_cache.result.error = mapped;
-                if (out) {
-                    *out = g_install_game_cache.result;
-                }
-                return mapped;
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: installed package 0x%08X but no eligible firmware "
+                "profile exposes launch metadata — rolling back install\n",
+                package_uid);
+            uninstall_new_packages(st.symsys.get(), pkgs, packages_before);
+            mapped = RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE;
+            g_install_game_cache = {};
+            g_install_game_cache.result.error = mapped;
+            if (out) {
+                out->error = mapped;
+                *out = g_install_game_cache.result;
             }
-
-            pkgs = st.symsys ? st.symsys->get_packages() : nullptr;
-            const std::set<package_key> new_packages =
-                diff_new_package_keys(packages_before, pkgs);
-
-            std::size_t compatible_device = 0;
-            std::uint32_t app_uid = 0;
-            if (!resolve_install_binding_across_devices(st, pkgs, new_packages,
-                    g_install_game_cache, compatible_device, app_uid)) {
-                EKA2L1_LR_LOG(RETRO_LOG_ERROR,
-                    "[eka2l1-lr] install_game: no installed firmware exposes a launchable "
-                    "AppList entry for the new package(s) — rolling back install\n");
-                uninstall_new_packages(st.symsys.get(), pkgs, packages_before);
-                mapped = RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE;
-                g_install_game_cache = {};
-                g_install_game_cache.result.error = mapped;
-                if (out) {
-                    out->error = mapped;
-                    *out = g_install_game_cache.result;
-                }
-                return mapped;
-            }
-
-            EKA2L1_LR_LOG(RETRO_LOG_INFO,
-                "[eka2l1-lr] install_game: launch UID 0x%08X ready on device %zu (app_path=%s)\n",
-                app_uid, compatible_device, g_install_game_cache.app_path.c_str());
-
-            mapped = RETRO_EKA2L1_INSTALL_OK;
-            break;
+            return mapped;
         }
     }
 
