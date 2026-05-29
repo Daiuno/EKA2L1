@@ -288,7 +288,7 @@ namespace eka2l1::dispatch {
         ~dispatcher();
 
         void set_graphics_driver(drivers::graphics_driver *driver);
-        void shutdown(drivers::graphics_driver *driver);
+        void shutdown(drivers::graphics_driver *driver, bool abandon_gpu = false);
 
         bool patch_libraries(const std::u16string &path, const patch_info *patches,
             const std::size_t patch_count);

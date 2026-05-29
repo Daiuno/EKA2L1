@@ -69,6 +69,33 @@ namespace gnuVG {
 		resize(temp, draw_surface_->dimension_.x, draw_surface_->dimension_.y);
 	}
 
+	void Context::abandon_gpu_resources() {
+		vertex_buffer_pusher.abandon();
+		index_buffer_pusher.abandon();
+
+		for (gnuVG::Context::FrameBuffer *framebuffer : available_temporary_framebuffers) {
+			framebuffer->framebuffer = framebuffer->color_buffer = framebuffer->stencil_buffer = 0;
+			delete framebuffer;
+		}
+
+		available_temporary_framebuffers.clear();
+
+		mask.framebuffer = mask.color_buffer = mask.stencil_buffer = 0;
+		temporary_a.framebuffer = temporary_a.color_buffer = temporary_a.stencil_buffer = 0;
+		temporary_b.framebuffer = temporary_b.color_buffer = temporary_b.stencil_buffer = 0;
+
+		objects.clear();
+		cleanup_lists.clear();
+
+		while (!framebuffer_pool.empty()) {
+			framebuffer_pool.pop();
+		}
+
+		while (!texture_pool.empty()) {
+			texture_pool.pop();
+		}
+	}
+
 	void Context::destroy(eka2l1::drivers::graphics_driver *driver, eka2l1::drivers::graphics_command_builder &builder) {
         vertex_buffer_pusher.destroy(builder);
         index_buffer_pusher.destroy(builder);

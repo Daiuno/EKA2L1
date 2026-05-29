@@ -813,6 +813,30 @@ namespace eka2l1::dispatch {
         }
     }
 
+    void egl_context_es_shared::abandon_gpu_resources() {
+        for (auto &obj: objects_) {
+            if (obj) {
+                obj->abandon();
+                obj.reset();
+            }
+        }
+
+        while (!texture_pools_2d_.empty()) {
+            texture_pools_2d_.pop();
+        }
+
+        while (!texture_pools_cube_.empty()) {
+            texture_pools_cube_.pop();
+        }
+
+        while (!buffer_pools_.empty()) {
+            buffer_pools_.pop();
+        }
+
+        vertex_buffer_pusher_.abandon();
+        index_buffer_pusher_.abandon();
+    }
+
     void egl_context_es_shared::destroy(drivers::graphics_driver *driver, drivers::graphics_command_builder &builder) {
         for (auto &obj: objects_) {
             if (obj) {

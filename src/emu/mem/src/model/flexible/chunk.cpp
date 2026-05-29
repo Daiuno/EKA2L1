@@ -37,6 +37,12 @@ namespace eka2l1::mem::flexible {
     }
 
     flexible_mem_model_chunk::~flexible_mem_model_chunk() {
+        // fixed_mapping_ is destroyed before mem_obj_; detach first so ~memory_object
+        // does not iterate a stale mapping whose owner_ was already torn down.
+        if (mem_obj_ && fixed_mapping_) {
+            mem_obj_->detach_mapping(fixed_mapping_.get());
+        }
+
         if (fixed_mapping_ && (flags_ & MEM_MODEL_CHUNK_REGION_USER_CODE)) {
             control_flexible *control_mm = reinterpret_cast<control_flexible *>(control_);
             for (auto &mmu : control_mm->mmus_) {

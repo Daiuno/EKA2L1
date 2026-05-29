@@ -117,12 +117,17 @@ namespace eka2l1::dispatch {
         dispatch_find_result->second.first(sys, sys->get_kernel_system()->crr_process(), sys->get_cpu());
     }
 
-    void dispatcher::shutdown(drivers::graphics_driver *driver) {
+    void dispatcher::shutdown(drivers::graphics_driver *driver, const bool abandon_gpu) {
         post_transferer_.destroy(driver);
 
         video_player_container_.clear();
         cameras_.clear();
         dsp_manager_.shutdown();
+
+        if (egl_controller_) {
+            egl_controller_->shutdown(driver, abandon_gpu);
+        }
+
         egl_controller_ = std::make_unique<egl_controller>(driver);
     }
 

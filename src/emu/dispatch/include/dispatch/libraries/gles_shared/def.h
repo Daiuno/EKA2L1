@@ -102,6 +102,11 @@ namespace eka2l1::dispatch {
         virtual gles_object_type object_type() const {
             return GLES_OBJECT_UNDEFINED;
         }
+
+        /// Drop GPU handles without returning them to the context pool (GL context already gone).
+        void abandon() {
+            driver_handle_ = 0;
+        }
     };
 
     enum gles_driver_texture_type {
@@ -393,6 +398,7 @@ namespace eka2l1::dispatch {
         
         virtual void flush_to_driver(egl_controller &controller, drivers::graphics_driver *driver, const bool is_frame_swap_flush = false) override;
         virtual void destroy(drivers::graphics_driver *driver, drivers::graphics_command_builder &builder) override;
+        void abandon_gpu_resources() override;
         virtual bool prepare_for_draw(drivers::graphics_driver *driver, egl_controller &controller, kernel::process *crr_process,
             const std::int32_t first_index, const std::uint32_t vcount) = 0;
         virtual bool prepare_for_clear(drivers::graphics_driver *driver, egl_controller &controller);

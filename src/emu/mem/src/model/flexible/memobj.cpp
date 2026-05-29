@@ -46,6 +46,7 @@ namespace eka2l1::mem::flexible {
     }
 
     memory_object::~memory_object() {
+        mappings_.clear();
         decommit(0, page_occupied_);
 
         if (data_ && !external_) {
@@ -113,6 +114,10 @@ namespace eka2l1::mem::flexible {
 
         // Unmap decomitted memory from all mappings
         for (auto &mapping : mappings_) {
+            if (!mapping || !mapping->owner_) {
+                continue;
+            }
+
             if (!mapping->unmap(page_offset, total_pages)) {
                 LOG_WARN(MEMORY, "Unable to unmap decommitted memory from a mapping!");
             }

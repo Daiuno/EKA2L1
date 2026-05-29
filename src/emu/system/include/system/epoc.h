@@ -131,6 +131,8 @@ namespace eka2l1 {
         ~system();
 
         void set_graphics_driver(drivers::graphics_driver *driver);
+        /// Drop guest EGL/VG GPU objects without submitting driver commands (host GL context already gone).
+        void abandon_graphics_resources();
         void set_audio_driver(drivers::audio_driver *driver);
         void set_sensor_driver(drivers::sensor_driver *driver);
         void set_debugger(debugger_base *new_debugger);

@@ -501,9 +501,6 @@ void engine_reset_stale_session_for_reload(core_state &st) {
         } else {
             st.graphics_driver->abort();
         }
-        if (st.symsys) {
-            st.symsys->set_graphics_driver(nullptr);
-        }
     }
 
     st.window.reset();
@@ -597,11 +594,11 @@ void force_immediate_worker_teardown(core_state &st) {
     engine_request_exit_if_started(st);
     if (st.gl_ready) {
         release_hw_graphics_resources(st, true);
-        if (st.symsys) {
-            st.symsys->set_graphics_driver(nullptr);
-        }
         reset_libretro_screen_session_state(st);
     } else {
+        if (st.symsys) {
+            st.symsys->abandon_graphics_resources();
+        }
         prepare_graphics_shutdown_for_os_join(st);
     }
     force_detach_libretro_audio_thread();
@@ -653,10 +650,16 @@ void notify_guest_thread_killed(kernel::thread *thread, const std::string &categ
     (void)reason;
 
     if (!thread || !is_abnormal_thread_kill(thread)) {
+        if (eka2l1::libretro::log_cb) {
+            eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+        }
         return;
     }
 
     if (!guest_process_matches(state(), thread->owning_process())) {
+        if (eka2l1::libretro::log_cb) {
+            eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+        }
         return;
     }
 
@@ -696,16 +699,13 @@ void engine_prepare_shutdown_threads(core_state &st) {
 }
 
 void engine_shutdown_game_session(core_state &st) {
+    engine_prepare_shutdown_threads(st);
+
     if (st.graphics_driver) {
         if (st.gl_ready) {
             release_hw_graphics_resources(st, false);
         } else {
             st.graphics_driver->abort();
-        }
-        // Only detach when a driver was attached — set_graphics_driver(nullptr) on a
-        // fresh dispatcher queries ES extension strings and crashes on a null driver.
-        if (st.symsys) {
-            st.symsys->set_graphics_driver(nullptr);
         }
     }
 
@@ -717,7 +717,14 @@ void engine_shutdown_game_session(core_state &st) {
     // before resetting st.audio_driver so player destructors can detach safely.
     if (st.symsys) {
         st.symsys->set_audio_driver(nullptr);
+
+        // Frontend context_destroy may have already run; abandon again if needed so
+        // ~system_impl does not replay GLES/VG destructors against a dead GL context.
+        if (!st.gl_ready) {
+            st.symsys->abandon_graphics_resources();
+        }
     }
+
     st.app_settings.reset();
     st.symsys.reset();
     st.config = nullptr;

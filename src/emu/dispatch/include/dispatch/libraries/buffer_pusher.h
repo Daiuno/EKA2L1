@@ -52,6 +52,7 @@ namespace eka2l1::dispatch {
 
         void initialize(const std::size_t size_per_buffer);
         void destroy(drivers::graphics_command_builder &builder);
+        void abandon();
         void done_frame();
 
         drivers::handle push_buffer(drivers::graphics_driver *drv, const std::uint8_t *data, const std::size_t buffer_size,

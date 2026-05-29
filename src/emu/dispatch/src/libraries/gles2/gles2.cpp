@@ -1058,6 +1058,27 @@ APPLY_PENDING_ROUTES:
         std::fill(texture_units_.begin(), texture_units_.end(), 0);
     }
 
+    void egl_context_es2::abandon_gpu_resources() {
+        while (!compiled_shader_cleanup_.empty()) {
+            compiled_shader_cleanup_.pop();
+        }
+
+        while (!linked_program_cleanup_.empty()) {
+            linked_program_cleanup_.pop();
+        }
+
+        while (!renderbuffer_pool_.empty()) {
+            renderbuffer_pool_.pop();
+        }
+
+        while (!framebuffer_pool_.empty()) {
+            framebuffer_pool_.pop();
+        }
+
+        input_descs_ = 0;
+        egl_context_es_shared::abandon_gpu_resources();
+    }
+
     void egl_context_es2::destroy(drivers::graphics_driver *driver, drivers::graphics_command_builder &builder) {
         while (!compiled_shader_cleanup_.empty()) {
             builder.destroy(compiled_shader_cleanup_.front());

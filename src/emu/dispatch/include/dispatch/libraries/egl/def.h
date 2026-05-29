@@ -553,6 +553,8 @@ namespace eka2l1::dispatch {
         virtual ~egl_context() = default;
 
         virtual void destroy(drivers::graphics_driver *driver, drivers::graphics_command_builder &builder);
+        /// Release host-side GLES/VG state without submitting GPU teardown (frontend GL context gone).
+        virtual void abandon_gpu_resources() {}
         virtual void flush_to_driver(egl_controller &controller, drivers::graphics_driver *driver, const bool is_frame_swap_flush = false) = 0;
         virtual egl_context_type context_type() const = 0;
         virtual void init_context_state() = 0;
@@ -581,7 +583,9 @@ namespace eka2l1::dispatch {
         ~egl_controller();
 
         void set_graphics_driver(drivers::graphics_driver *driver);
-        void shutdown();
+        /// Tear down all contexts/surfaces. When \p teardown_driver is set, use it
+        /// instead of driver_ (needed when driver_ was cleared before dispatcher shutdown).
+        void shutdown(drivers::graphics_driver *teardown_driver = nullptr, bool abandon_gpu = false);
 
         gles1_shaderman &get_es1_shaderman() {
             return es1_shaderman_;

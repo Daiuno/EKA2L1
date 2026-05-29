@@ -55,6 +55,26 @@ namespace eka2l1::dispatch {
                 delete buffers_[i].data_;
             }
         }
+
+        buffers_.clear();
+        current_buffer_ = 0;
+        size_per_buffer_ = 0;
+    }
+
+    void graphics_buffer_pusher::abandon() {
+        for (std::size_t i = 0; i < buffers_.size(); i++) {
+            if (buffers_[i].data_) {
+                delete buffers_[i].data_;
+                buffers_[i].data_ = nullptr;
+            }
+
+            buffers_[i].buffer_ = 0;
+            buffers_[i].used_size_ = 0;
+        }
+
+        buffers_.clear();
+        current_buffer_ = 0;
+        size_per_buffer_ = 0;
     }
 
     void graphics_buffer_pusher::flush(drivers::graphics_command_builder &builder) {

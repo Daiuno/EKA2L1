@@ -162,8 +162,9 @@ namespace eka2l1 {
             kernel::process *own = get_own_process();
 
             if (!mmc_impl_unq_) {
-                if (own->get_mem_model())
+                if (own && own->get_mem_model()) {
                     own->get_mem_model()->delete_chunk(mmc_impl_);
+                }
             } else {
                 mmc_impl_unq_.reset();
             }

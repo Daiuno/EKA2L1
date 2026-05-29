@@ -52,5 +52,7 @@ namespace eka2l1::mem::flexible {
          * @returns     True on success.
          */
         bool destroy(flexible_mem_model_chunk *chunk);
+
+        bool owns(const flexible_mem_model_chunk *chunk) const;
     };
 }

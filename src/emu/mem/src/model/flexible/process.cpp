@@ -152,9 +152,35 @@ namespace eka2l1::mem::flexible {
         control_flexible *fl_control = reinterpret_cast<control_flexible *>(control_);
 
         for (auto &attach: attachs_) {
-            attach.chunk_->mem_obj_->detach_mapping(attach.map_.get());
-            fl_control->chunk_mngr_->destroy(reinterpret_cast<flexible_mem_model_chunk *>(attach.chunk_));
+            if (!attach.chunk_ || !attach.map_) {
+                continue;
+            }
+
+            auto *fl_chunk = reinterpret_cast<flexible_mem_model_chunk *>(attach.chunk_);
+
+            // Kernel wipeout destroys chunks before processes; skip stale attach entries.
+            if (!fl_control->chunk_mngr_->owns(fl_chunk)) {
+                continue;
+            }
+
+            if (fl_chunk->mem_obj_) {
+                fl_chunk->mem_obj_->detach_mapping(attach.map_.get());
+            }
         }
+
+        for (auto &attach: attachs_) {
+            if (!attach.chunk_) {
+                continue;
+            }
+
+            auto *fl_chunk = reinterpret_cast<flexible_mem_model_chunk *>(attach.chunk_);
+
+            if (fl_control->chunk_mngr_->owns(fl_chunk)) {
+                fl_control->chunk_mngr_->destroy(fl_chunk);
+            }
+        }
+
+        attachs_.clear();
     }
 
     static bool should_do_cpu_manipulate(const std::uint32_t flags) {

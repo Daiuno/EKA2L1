@@ -95,6 +95,10 @@ namespace eka2l1::dispatch {
     }
 
     void egl_context::destroy(drivers::graphics_driver *driver, drivers::graphics_command_builder &builder) {
+        if (!driver) {
+            return;
+        }
+
         drivers::command_list retrieved = builder.retrieve_command_list();
         driver->submit_command_list(retrieved);
     }
@@ -104,13 +108,28 @@ namespace eka2l1::dispatch {
         , es1_shaderman_(driver) {
     }
 
-    void egl_controller::shutdown() {
+    void egl_controller::shutdown(drivers::graphics_driver *teardown_driver, const bool abandon_gpu) {
+        drivers::graphics_driver *const drv = teardown_driver ? teardown_driver : driver_;
+
+        if (abandon_gpu || !drv) {
+            for (auto &ctx: contexts_) {
+                if (ctx) {
+                    ctx->abandon_gpu_resources();
+                }
+            }
+
+            contexts_.clear();
+            dsurfaces_.clear();
+            active_context_.clear();
+            return;
+        }
+
         drivers::graphics_command_builder cmd_builder;
         bool freed_once = false;
 
         for (auto &ctx: contexts_) {
             if (ctx) {
-                ctx->destroy(driver_, cmd_builder);
+                ctx->destroy(drv, cmd_builder);
                 freed_once = true;
             }
         }
@@ -123,11 +142,12 @@ namespace eka2l1::dispatch {
 
         if (freed_once) {
             drivers::command_list list = cmd_builder.retrieve_command_list();
-            driver_->submit_command_list(list);
+            drv->submit_command_list(list);
         }
 
         contexts_.clear();
         dsurfaces_.clear();
+        active_context_.clear();
     }
 
     egl_controller::~egl_controller() {

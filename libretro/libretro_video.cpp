@@ -286,17 +286,29 @@ void on_context_destroy() {
 
     {
         std::lock_guard<std::mutex> guard(st.lock);
+        const bool defer_driver_teardown = st.symsys && st.game_loaded;
+
         if (st.graphics_driver) {
             if (st.gl_ready) {
                 release_hw_graphics_resources(st, false);
-            } else {
+            } else if (!defer_driver_teardown) {
                 st.graphics_driver->abort();
             }
+        }
+
+        // retro_unload_game may run after the frontend tears down GL. Keep symsys +
+        // graphics_driver alive so dispatcher can abandon GLES/VG host state safely.
+        if (defer_driver_teardown) {
+            if (st.symsys) {
+                st.symsys->abandon_graphics_resources();
+            }
+        } else if (st.graphics_driver) {
             if (st.symsys) {
                 st.symsys->set_graphics_driver(nullptr);
             }
             st.graphics_driver.reset();
         }
+
         reset_libretro_screen_session_state(st);
         st.gl_ready = false;
         eka2l1::drivers::libretro_hw::get_current_framebuffer = nullptr;

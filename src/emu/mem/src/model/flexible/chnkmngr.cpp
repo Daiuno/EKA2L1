@@ -50,4 +50,18 @@ namespace eka2l1::mem::flexible {
         chunks_.erase(ite);
         return true;
     }
+
+    bool chunk_manager::owns(const flexible_mem_model_chunk *chunk) const {
+        if (!chunk) {
+            return false;
+        }
+
+        for (const auto &inst : chunks_) {
+            if (inst && inst.get() == chunk) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }

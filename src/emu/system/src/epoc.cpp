@@ -181,6 +181,7 @@ namespace eka2l1 {
         };
 
         void set_graphics_driver(drivers::graphics_driver *graphics_driver);
+        void abandon_graphics_resources();
         void set_audio_driver(drivers::audio_driver *audio_driver);
         void set_sensor_driver(drivers::sensor_driver *sensor_driver);
 
@@ -633,6 +634,16 @@ namespace eka2l1 {
 
         if (dispatcher_) {
             dispatcher_->set_graphics_driver(gdriver);
+        }
+
+        end_access();
+    }
+
+    void system_impl::abandon_graphics_resources() {
+        start_access();
+
+        if (dispatcher_) {
+            dispatcher_->shutdown(gdriver, true);
         }
 
         end_access();
@@ -1289,6 +1300,10 @@ namespace eka2l1 {
 
     void system::set_graphics_driver(drivers::graphics_driver *graphics_driver) {
         return impl->set_graphics_driver(graphics_driver);
+    }
+
+    void system::abandon_graphics_resources() {
+        return impl->abandon_graphics_resources();
     }
 
     void system::set_audio_driver(drivers::audio_driver *adriver) {
