@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// RetroPad <-> Symbian key bridge.
+// RetroPad / RETRO_DEVICE_POINTER <-> Symbian input bridge.
 //
 // Android EKA2L1 injects host keys via `key_raw` + Symbian std_scan_code values
-// (see Keycode.java). We mirror that path instead of Qt's `key` + keycode.inc
+// (see Keycode.java) and touch via `input_event_type::touch` (see thread.cpp
+// touch_screen). We mirror both paths instead of Qt's `key` + keycode.inc
 // mapping, which rejects unmapped codes in make_key_event().
 
 #include "libretro_input.h"
@@ -11,11 +12,13 @@
 
 #include <drivers/input/common.h>
 #include <kernel/kernel.h>
+#include <services/window/screen.h>
 #include <services/window/window.h>
 #include <system/epoc.h>
 
 #include <array>
 #include <atomic>
+#include <algorithm>
 #include <cstdint>
 
 namespace eka2l1::libretro {
@@ -63,6 +66,17 @@ binding l2_binding{RETRO_DEVICE_ID_JOYPAD_L2, SC_1};
 binding r2_binding{RETRO_DEVICE_ID_JOYPAD_R2, SC_3};
 
 std::atomic<bool> logged_first_key{false};
+std::atomic<bool> logged_first_touch{false};
+
+constexpr unsigned kMaxPointers = 16;
+
+struct pointer_slot {
+    bool pressed = false;
+    int  last_x  = 0;
+    int  last_y  = 0;
+};
+
+std::array<pointer_slot, kMaxPointers> g_pointers{};
 
 window_server *get_winserv(core_state &st) {
     if (!st.symsys) {
@@ -118,6 +132,117 @@ void dispatch_edge(binding &b, window_server *winserv) {
         now ? drivers::key_state::pressed : drivers::key_state::released);
 }
 
+int pointer_to_pixel(const int16_t coord, const unsigned dimension) {
+    if (dimension == 0) {
+        return 0;
+    }
+    return static_cast<int>(
+        (static_cast<int>(coord) + 0x7fff) / static_cast<float>(0x7fff * 2) * dimension);
+}
+
+void queue_touch(window_server *winserv, const int x, const int y, const int z,
+    const drivers::mouse_action action, const unsigned pointer_id) {
+    if (!winserv) {
+        return;
+    }
+
+    drivers::input_event evt{};
+    evt.type_ = drivers::input_event_type::touch;
+    evt.mouse_.pos_x_ = x;
+    evt.mouse_.pos_y_ = y;
+    evt.mouse_.pos_z_ = z;
+    evt.mouse_.mouse_id = pointer_id;
+    evt.mouse_.button_ = drivers::mouse_button::mouse_button_left;
+    evt.mouse_.action_ = action;
+    evt.mouse_.raw_screen_pos_ = false;
+    winserv->queue_input_from_driver(evt);
+
+    if (!logged_first_touch.exchange(true, std::memory_order_relaxed)) {
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr] first touch injected: ptr=%u (%d,%d) action=%d\n",
+            pointer_id, x, y, static_cast<int>(action));
+    }
+}
+
+void poll_pointer_input(core_state &st, window_server *winserv) {
+    if (!input_state_cb || !winserv) {
+        return;
+    }
+
+    epoc::screen *scr = winserv->get_current_focus_screen();
+    if (!scr) {
+        return;
+    }
+
+    // Libretro pointer coords are relative to the game image. Our HW path
+    // composites the Symbian screen 1:1 into the core framebuffer, so keep the
+    // host draw origin/scale aligned with Android's full-frame touch mapping.
+    scr->absolute_pos = {0, 0};
+    if (st.graphics_driver) {
+        scr->set_native_scale_factor(st.graphics_driver.get(), 1.0f, 1.0f);
+    }
+
+    unsigned touch_width = st.fb_width ? st.fb_width : 640u;
+    unsigned touch_height = st.fb_height ? st.fb_height : 480u;
+    const auto &mode = scr->current_mode();
+    if (mode.size.x > 0 && mode.size.y > 0) {
+        touch_width = static_cast<unsigned>(mode.size.x);
+        touch_height = static_cast<unsigned>(mode.size.y);
+    }
+
+    const unsigned active_count = std::min(
+        static_cast<unsigned>(input_state_cb(0, RETRO_DEVICE_POINTER, 0,
+            RETRO_DEVICE_ID_POINTER_COUNT)),
+        kMaxPointers);
+
+    // Walk every slot each frame. Do not stop at the first inactive index:
+    // after a pinch both fingers may lift together and index 1 would otherwise
+    // never receive its release (Symbian keeps ptr_num=1 down → zoom/drag).
+    for (unsigned idx = 0; idx < kMaxPointers; ++idx) {
+        auto &ps = g_pointers[idx];
+        const bool was = ps.pressed;
+
+        const bool in_active_set = idx < active_count;
+        const bool now = in_active_set &&
+            input_state_cb(0, RETRO_DEVICE_POINTER, idx,
+                RETRO_DEVICE_ID_POINTER_PRESSED) != 0;
+
+        int x = ps.last_x;
+        int y = ps.last_y;
+        if (now) {
+            x = pointer_to_pixel(
+                input_state_cb(0, RETRO_DEVICE_POINTER, idx, RETRO_DEVICE_ID_POINTER_X),
+                touch_width);
+            y = pointer_to_pixel(
+                input_state_cb(0, RETRO_DEVICE_POINTER, idx, RETRO_DEVICE_ID_POINTER_Y),
+                touch_height);
+        }
+
+        if (now) {
+            if (!was) {
+                queue_touch(winserv, x, y, 0, drivers::mouse_action_press, idx);
+            } else if (x != ps.last_x || y != ps.last_y) {
+                queue_touch(winserv, x, y, 0, drivers::mouse_action_repeat, idx);
+            }
+        } else if (was) {
+            queue_touch(winserv, ps.last_x, ps.last_y, 0, drivers::mouse_action_release, idx);
+        }
+
+        ps.pressed = now;
+        if (now) {
+            ps.last_x = x;
+            ps.last_y = y;
+        }
+    }
+}
+
+void reset_pointer_state() {
+    for (auto &ps : g_pointers) {
+        ps = pointer_slot{};
+    }
+    logged_first_touch.store(false, std::memory_order_relaxed);
+}
+
 } // namespace
 
 void set_input_descriptors() {
@@ -146,6 +271,8 @@ void set_input_descriptors() {
 }
 
 void setup_input_bridge(core_state &st) {
+    reset_pointer_state();
+
     auto *winserv = get_winserv(st);
     if (!winserv) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
@@ -154,7 +281,7 @@ void setup_input_bridge(core_state &st) {
     }
 
     EKA2L1_LR_LOG(RETRO_LOG_INFO,
-        "[eka2l1-lr] input bridge wired to WServ\n");
+        "[eka2l1-lr] input bridge wired to WServ (joypad + pointer)\n");
 }
 
 void poll_input() {
@@ -178,6 +305,8 @@ void poll_input() {
     }
     dispatch_edge(l2_binding, winserv);
     dispatch_edge(r2_binding, winserv);
+
+    poll_pointer_input(st, winserv);
 }
 
 } // namespace eka2l1::libretro

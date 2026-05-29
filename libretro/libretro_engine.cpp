@@ -583,7 +583,7 @@ void schedule_guest_app_shutdown(const char *trigger) {
         trigger ? trigger : "unknown");
 
     if (eka2l1::libretro::log_cb) {
-        eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+        eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed schedule_guest_app_shutdown");
     }
 }
 
@@ -651,15 +651,12 @@ void notify_guest_thread_killed(kernel::thread *thread, const std::string &categ
 
     if (!thread || !is_abnormal_thread_kill(thread)) {
         if (eka2l1::libretro::log_cb) {
-            eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+            eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed !is_abnormal_thread_kill");
         }
         return;
     }
 
     if (!guest_process_matches(state(), thread->owning_process())) {
-        if (eka2l1::libretro::log_cb) {
-            eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
-        }
         return;
     }
 

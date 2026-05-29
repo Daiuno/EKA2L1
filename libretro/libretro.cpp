@@ -158,7 +158,7 @@ void execute_pending_action(core_state &st) {
                     "[eka2l1-lr] cannot launch UID=0x%08X (not installed?)\n",
                     st.target_app_uid);
                 if (eka2l1::libretro::log_cb) {
-                    eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed");
+                    eka2l1::libretro::log_cb(RETRO_LOG_ERROR, "[EKA2L1] Symbian App Killed launch_app_in_session");
                 }
             }
             break;
