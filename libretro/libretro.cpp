@@ -69,10 +69,12 @@ namespace {
 //   uid:0xXXXXXXXX   -> launch an already-installed app by Symbian UID.
 //   uid:<decimal>    -> same, decimal UID.
 //   pkg:<abs-path>   -> install the .sis/.sisx + autorun via UID.
-//   ngage:<abs-path> -> install N-Gage 2.0 game card folder + autorun.
-//   <raw path>       -> if extension matches .sis/.sisx/.n-gage/.nge/.app:
-//                       treat as `pkg:` ; otherwise treat the path as a
-//                       Symbian content document (deferred to engine).
+//   ngage:<abs-folder> -> install original N-Gage (1.0 / S60v1) game-card dump
+//                         folder (system/apps/…) + autorun.
+//   <raw path>         -> if extension matches .sis/.sisx/.n-gage/.nge/.app:
+//                         treat as `pkg:` (.n-gage = N-Gage 2.0 service package);
+//                         otherwise treat the path as a Symbian content document
+//                         (deferred to engine).
 struct parsed_path {
     core_state::pending_action action = core_state::pending_action::none;
     std::string                arg;

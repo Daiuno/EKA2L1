@@ -81,9 +81,10 @@ struct core_state {
         none = 0,
         launch_uid,     // path = `uid:0xXXXXXXXX`        — launch installed app.
         install_pkg,    // path = `pkg:/abs/path.sis|.app` — install .sis + autorun.
-        install_ngage,  // path = `ngage:/abs/folder`     — install N-Gage card + autorun.
-        autoexec_path,  // path = raw `.sis/.app/.n-gage` — same as install_pkg, kept for
-                        // clarity of the user-visible content path.
+        install_ngage,  // path = `ngage:/abs/folder` — install original N-Gage (1.0)
+                        // game-card dump (system/apps/…) + autorun.
+        autoexec_path,  // path = raw `.sis/.sisx/.n-gage/.nge/.app` — same as
+                        // install_pkg (.n-gage = N-Gage 2.0 service package).
     };
     pending_action launch_action = pending_action::none;
     std::string    launch_arg;          // payload (path or "0x...").

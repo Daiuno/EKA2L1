@@ -44,6 +44,7 @@
 #include <system/installation/firmware.h>
 #include <system/installation/rpkg.h>
 #include <utils/apacmd.h>
+#include <utils/bafl.h>
 
 #include <lunasvg.h>
 
@@ -677,6 +678,25 @@ bool is_reg_entry_probably_system_app(const ::eka2l1::apa_app_registry &reg) {
             (reg.mandatory_info.uid < WARE_APP_UID_START));
 }
 
+void normalize_symbian_path_letters_ci(std::string &path) {
+    if (path.empty() || !::eka2l1::common::is_platform_case_sensitive()) {
+        return;
+    }
+
+    for (char &ch : path) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+}
+
+std::u16string ngage_e_aif_path_for_folder(const std::string &folder_name) {
+    std::string folder = folder_name;
+    normalize_symbian_path_letters_ci(folder);
+    return ::eka2l1::add_path(u"E:\\system\\apps\\",
+        ::eka2l1::common::utf8_to_ucs2(::eka2l1::add_path(folder, folder + ".aif")));
+}
+
 struct install_device_result_cache {
     retro_eka2l1_install_device_result result{};
     std::string firmware_code;
@@ -700,8 +720,17 @@ struct install_game_result_cache {
     std::string compatible_symbian_platform;
 };
 
+bool is_text_empty(const std::string &s);
+bool enrich_ngage_registry_from_mounted_e(::eka2l1::libretro::core_state &st,
+                                          ::eka2l1::apa_app_registry &reg);
+void finalize_ngage_install_cache_paths(install_game_result_cache &cache);
+
 install_device_result_cache g_install_device_cache;
 install_game_result_cache   g_install_game_cache;
+
+void fill_compatible_device_into_install_cache(::eka2l1::libretro::core_state &st,
+                                               std::size_t device_index,
+                                               install_game_result_cache &cache);
 
 using package_key = std::pair<std::uint32_t, std::int32_t>;
 
@@ -751,6 +780,58 @@ bool classify_game_install_path(const char *path, bool &is_ngage_folder) {
     return path_ends_with_ci(path, ".sis") || path_ends_with_ci(path, ".sisx") ||
            path_ends_with_ci(path, ".nge") || path_ends_with_ci(path, ".n-gage") ||
            path_ends_with_ci(path, ".app");
+}
+
+enum retro_eka2l1_install_error map_ngage_game_card_err(
+    ::eka2l1::ngage_game_card_install_error rc) {
+    switch (rc) {
+        case ::eka2l1::ngage_game_card_install_success:
+            return RETRO_EKA2L1_INSTALL_OK;
+        case ::eka2l1::ngage_game_card_no_game_data_folder:
+            return RETRO_EKA2L1_INSTALL_NOT_EXIST;
+        case ::eka2l1::ngage_game_card_no_game_registeration_info:
+        case ::eka2l1::ngage_game_card_registeration_corrupted:
+            return RETRO_EKA2L1_INSTALL_INVALID_PACKAGE;
+        case ::eka2l1::ngage_game_card_more_than_one_data_folder:
+        case ::eka2l1::ngage_game_card_general_error:
+        default:
+            return RETRO_EKA2L1_INSTALL_GENERAL_FAILURE;
+    }
+}
+
+void log_ngage_game_card_err(const char *path, ::eka2l1::ngage_game_card_install_error rc) {
+    switch (rc) {
+        case ::eka2l1::ngage_game_card_no_game_data_folder:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card dump missing system/apps under %s "
+                "(folder names matched case-insensitively; check folder depth)\n", path);
+            break;
+        case ::eka2l1::ngage_game_card_more_than_one_data_folder:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card dump has more than one game folder under "
+                "system/apps: %s\n", path);
+            break;
+        case ::eka2l1::ngage_game_card_no_game_registeration_info:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card dump has no registration .aif under "
+                "system/apps/<GameName>/ (stem+extension matched case-insensitively, e.g. "
+                "6RBC.aif / 6RBC.AIF / 6RBC.Aif): %s\n", path);
+            break;
+        case ::eka2l1::ngage_game_card_registeration_corrupted:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card .aif registration is corrupt: %s\n", path);
+            break;
+        case ::eka2l1::ngage_game_card_general_error:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card install failed (E: drive unavailable — "
+                "install N-Gage 1.0 / S60v1 firmware first): %s\n", path);
+            break;
+        default:
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr] install_game: N-Gage card install failed (rc=%d): %s\n",
+                static_cast<int>(rc), path);
+            break;
+    }
 }
 
 void fill_device_entry_from_engine(std::size_t index, const ::eka2l1::device &dvc,
@@ -1010,6 +1091,109 @@ bool fill_app_stub_from_package(::eka2l1::manager::packages *pkgs, std::uint32_t
     return true;
 }
 
+bool fill_app_entry_from_registry(::eka2l1::libretro::core_state &st,
+                                  ::eka2l1::apa_app_registry &reg,
+                                  install_game_result_cache &cache) {
+    if (reg.mandatory_info.uid == 0) {
+        return false;
+    }
+
+    cache.short_caption = ::eka2l1::common::ucs2_to_utf8(
+        reg.mandatory_info.short_caption.to_std_string(nullptr));
+    cache.long_caption = ::eka2l1::common::ucs2_to_utf8(
+        reg.mandatory_info.long_caption.to_std_string(nullptr));
+    if (cache.short_caption.empty() && !cache.long_caption.empty()) {
+        cache.short_caption = cache.long_caption;
+    } else if (cache.long_caption.empty() && !cache.short_caption.empty()) {
+        cache.long_caption = cache.short_caption;
+    }
+    cache.app_path = ::eka2l1::common::ucs2_to_utf8(
+        reg.mandatory_info.app_path.to_std_string(nullptr));
+    cache.icon_png.clear();
+
+    if (auto *alserv = resolve_applist(st)) {
+        decode_app_icon_png(st, alserv, reg, cache.icon_png);
+    }
+
+    retro_eka2l1_app_entry &e = cache.result.app;
+    e.uid           = reg.mandatory_info.uid;
+    e.short_caption = cache.short_caption.c_str();
+    e.long_caption  = cache.long_caption.c_str();
+    e.app_path      = cache.app_path.c_str();
+    if (!cache.icon_png.empty()) {
+        e.icon_file      = cache.icon_png.data();
+        e.icon_file_size = cache.icon_png.size();
+    } else {
+        e.icon_file      = nullptr;
+        e.icon_file_size = 0;
+    }
+    e.drive_letter  = static_cast<char>('a' + static_cast<int>(reg.land_drive));
+    e.is_system_app = is_reg_entry_probably_system_app(reg);
+    e.is_hidden     = reg.caps.is_hidden;
+    e.is_user_installed = true;
+    return true;
+}
+
+bool bind_ngage_card_install_result(::eka2l1::libretro::core_state &st,
+                                    install_game_result_cache &cache,
+                                    const ::eka2l1::apa_app_registry *install_reg = nullptr) {
+    auto *symsys = st.symsys.get();
+    if (!symsys || !st.config) {
+        return false;
+    }
+
+    refresh_applist_registries(st);
+
+    ::eka2l1::apa_app_registry registry;
+    bool have_registry = false;
+    if (install_reg && install_reg->mandatory_info.uid != 0) {
+        registry = *install_reg;
+        have_registry = true;
+    } else if (symsys->get_ngage_game_info_mounted(registry)) {
+        have_registry = true;
+    }
+
+    if (!have_registry) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] install_game: N-Gage card copied but mounted E: game "
+            "metadata could not be read\n");
+        return false;
+    }
+
+    const std::uint32_t uid = registry.mandatory_info.uid;
+    if (uid == 0) {
+        return false;
+    }
+
+    if (!fill_app_entry_for_uid(st, uid, cache) ||
+        (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption))) {
+        enrich_ngage_registry_from_mounted_e(st, registry);
+        if (!fill_app_entry_from_registry(st, registry, cache)) {
+            if (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption)) {
+                return false;
+            }
+        }
+    }
+    cache.result.app.is_user_installed = true;
+    finalize_ngage_install_cache_paths(cache);
+
+    const std::size_t device_index = static_cast<std::size_t>(st.config->device);
+    fill_compatible_device_into_install_cache(st, device_index, cache);
+
+    cache.packages.clear();
+    cache.package_names.clear();
+    cache.vendor_names.clear();
+    cache.result.packages      = nullptr;
+    cache.result.package_count = 0;
+    cache.result.error         = RETRO_EKA2L1_INSTALL_OK;
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] install_game: N-Gage card ready uid=0x%08X app_path=%s\n",
+        uid,
+        cache.app_path.empty() ? "(none)" : cache.app_path.c_str());
+    return true;
+}
+
 bool fill_app_entry_for_uid_across_devices(::eka2l1::libretro::core_state &st,
                                            std::uint32_t uid,
                                            install_game_result_cache &cache) {
@@ -1139,6 +1323,104 @@ bool is_text_empty(const std::string &s) {
         }
     }
     return true;
+}
+
+bool enrich_ngage_registry_from_mounted_e(::eka2l1::libretro::core_state &st,
+                                          ::eka2l1::apa_app_registry &reg) {
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    auto *io = symsys->get_io_system();
+    if (!io) {
+        return false;
+    }
+
+    std::string folder_name;
+    const std::string app_path_utf8 = ::eka2l1::common::ucs2_to_utf8(
+        reg.mandatory_info.app_path.to_std_string(nullptr));
+    if (!app_path_utf8.empty()) {
+        folder_name = ::eka2l1::filename(::eka2l1::file_directory(app_path_utf8));
+    }
+
+    if (folder_name.empty()) {
+        ::eka2l1::apa_app_registry mounted;
+        if (!symsys->get_ngage_game_info_mounted(mounted)) {
+            return false;
+        }
+        reg = mounted;
+        const std::string mounted_app_path = ::eka2l1::common::ucs2_to_utf8(
+            reg.mandatory_info.app_path.to_std_string(nullptr));
+        folder_name = ::eka2l1::filename(::eka2l1::file_directory(mounted_app_path));
+    }
+
+    if (folder_name.empty()) {
+        return false;
+    }
+
+    normalize_symbian_path_letters_ci(folder_name);
+
+    const std::u16string aif_path = ngage_e_aif_path_for_folder(folder_name);
+    reg.land_drive = ::drive_e;
+    reg.rsc_path = aif_path;
+    reg.mandatory_info.app_path = ::eka2l1::replace_extension(aif_path, u".app");
+
+    ::eka2l1::symfile aif_file = io->open_file(aif_path, READ_MODE | BIN_MODE);
+    if (!aif_file) {
+        return reg.mandatory_info.uid != 0;
+    }
+
+    ::eka2l1::ro_file_stream aif_stream(aif_file.get());
+    if (!aif_stream.valid()) {
+        return reg.mandatory_info.uid != 0;
+    }
+
+    auto *kern = symsys->get_kernel_system();
+    const language lang = kern ? kern->get_current_language() : language::en;
+
+    (void)::eka2l1::read_registeration_info_aif(
+        reinterpret_cast<::eka2l1::common::ro_stream *>(&aif_stream), reg, ::drive_e, lang);
+
+    if (reg.mandatory_info.short_caption.get_length() == 0) {
+        const std::u16string caption_to_use =
+            ::eka2l1::replace_extension(::eka2l1::filename(aif_path, true), u"");
+        reg.mandatory_info.short_caption.assign(nullptr, caption_to_use);
+        reg.mandatory_info.long_caption.assign(nullptr, caption_to_use);
+    }
+
+    aif_file->seek(0, file_seek_mode::beg);
+    if (auto *fbss = resolve_fbs_server(st)) {
+        reg.app_icons.clear();
+        (void)::eka2l1::read_icon_data_aif(
+            reinterpret_cast<::eka2l1::common::ro_stream *>(&aif_stream), fbss, reg.app_icons, 0);
+    }
+
+    std::u16string caption_file_path =
+        ::eka2l1::replace_extension(aif_path, u"") + u"_caption.rsc";
+    caption_file_path =
+        ::eka2l1::utils::get_nearest_lang_file(io, caption_file_path, lang, ::drive_e);
+
+    if (::eka2l1::symfile caption_file = io->open_file(caption_file_path, READ_MODE | BIN_MODE)) {
+        ::eka2l1::ro_file_stream caption_stream(caption_file.get());
+        if (caption_stream.valid()) {
+            (void)::eka2l1::read_caption_data_oldarch(
+                reinterpret_cast<::eka2l1::common::ro_stream *>(&caption_stream), reg);
+        }
+    }
+
+    return reg.mandatory_info.uid != 0;
+}
+
+void finalize_ngage_install_cache_paths(install_game_result_cache &cache) {
+    normalize_symbian_path_letters_ci(cache.app_path);
+    cache.result.app.app_path = cache.app_path.empty() ? "" : cache.app_path.c_str();
+    if (!cache.app_path.empty()) {
+        const char drive = cache.app_path[0];
+        if (drive >= 'a' && drive <= 'z') {
+            cache.result.app.drive_letter = drive;
+        }
+    }
 }
 
 std::u16string symbian_install_root_key(const std::u16string &path) {
@@ -1972,6 +2254,98 @@ void fill_packages_for_uid(::eka2l1::manager::packages *pkgs, std::uint32_t uid,
     slot.entry.package_count = static_cast<uint32_t>(slot.packages.size());
 }
 
+bool append_ngage_card_user_game(::eka2l1::libretro::core_state &st,
+                                 std::size_t device_index,
+                                 std::set<std::uint32_t> &added_app_uids,
+                                 game_list_cache &games_cache) {
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    ::eka2l1::apa_app_registry ngage_reg;
+    if (!symsys->get_ngage_game_info_mounted(ngage_reg)) {
+        return false;
+    }
+
+    const std::uint32_t uid = ngage_reg.mandatory_info.uid;
+    if (uid == 0 || added_app_uids.find(uid) != added_app_uids.end()) {
+        return false;
+    }
+
+    install_game_result_cache cache{};
+    if (!fill_app_entry_for_uid(st, uid, cache) ||
+        (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption))) {
+        enrich_ngage_registry_from_mounted_e(st, ngage_reg);
+        if (!fill_app_entry_from_registry(st, ngage_reg, cache)) {
+            return false;
+        }
+    }
+    if (is_text_empty(cache.app_path)) {
+        return false;
+    }
+
+    finalize_ngage_install_cache_paths(cache);
+
+    game_slot_cache slot{};
+    apply_install_cache_to_game_slot(cache, slot);
+    slot.entry.app.is_user_installed = true;
+    fill_compatible_device_into_game_slot(st, device_index, slot);
+    added_app_uids.insert(uid);
+    games_cache.slots.push_back(std::move(slot));
+    finalize_game_slot_pointers(games_cache.slots.back());
+    return true;
+}
+
+void append_e_drive_user_games_from_applist(::eka2l1::libretro::core_state &st,
+                                            ::eka2l1::manager::packages *pkgs,
+                                            std::size_t device_index,
+                                            std::set<std::uint32_t> &added_app_uids,
+                                            game_list_cache &games_cache) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return;
+    }
+
+    for (auto &reg : alserv->get_registerations()) {
+        if (reg.land_drive != ::drive_e) {
+            continue;
+        }
+        if (reg.caps.is_hidden) {
+            continue;
+        }
+        if (is_reg_entry_probably_system_app(reg)) {
+            continue;
+        }
+
+        const std::uint32_t uid = reg.mandatory_info.uid;
+        if (uid == 0 || added_app_uids.find(uid) != added_app_uids.end()) {
+            continue;
+        }
+        if (uid_has_removable_package(pkgs, uid)) {
+            continue;
+        }
+
+        install_game_result_cache cache{};
+        if (!fill_app_entry_from_registry(st, reg, cache)) {
+            continue;
+        }
+        if (is_text_empty(cache.app_path)) {
+            continue;
+        }
+
+        finalize_ngage_install_cache_paths(cache);
+
+        game_slot_cache slot{};
+        apply_install_cache_to_game_slot(cache, slot);
+        slot.entry.app.is_user_installed = true;
+        fill_compatible_device_into_game_slot(st, device_index, slot);
+        added_app_uids.insert(uid);
+        games_cache.slots.push_back(std::move(slot));
+        finalize_game_slot_pointers(games_cache.slots.back());
+    }
+}
+
 void clear_extension_caches_impl() {
     // Install/get list caches intentionally hold const char* returned to the
     // frontend. They must survive extension_engine_guard teardown (install_rom_ex
@@ -2016,6 +2390,8 @@ using ::eka2l1::libretro::fill_install_game_packages;
 using ::eka2l1::libretro::fill_installed_device_result;
 using ::eka2l1::libretro::find_newest_user_app_uid;
 using ::eka2l1::libretro::map_dev_err;
+using ::eka2l1::libretro::map_ngage_game_card_err;
+using ::eka2l1::libretro::log_ngage_game_card_err;
 using ::eka2l1::libretro::read_device_default_screen;
 using ::eka2l1::libretro::apply_symbian_version_to_entry;
 using ::eka2l1::libretro::find_device_by_firmware_code;
@@ -2048,6 +2424,9 @@ using ::eka2l1::libretro::has_firmware_matching_sis_type;
 using ::eka2l1::libretro::parse_old_sis_install_identity;
 using ::eka2l1::libretro::bind_new_sis_install_result;
 using ::eka2l1::libretro::bind_old_sis_install_result;
+using ::eka2l1::libretro::bind_ngage_card_install_result;
+using ::eka2l1::libretro::append_ngage_card_user_game;
+using ::eka2l1::libretro::fill_app_entry_from_registry;
 using ::eka2l1::libretro::collect_old_sis_bind_package_candidates;
 using ::eka2l1::libretro::any_package_keys_have_materialized_files;
 using ::eka2l1::libretro::uninstall_new_packages;
@@ -2371,6 +2750,10 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
             g_games_cache.slots.push_back(std::move(slot));
             finalize_game_slot_pointers(g_games_cache.slots.back());
         }
+
+        // N-Gage 1.0 card dumps land on E: without SIS package registry rows.
+        append_ngage_card_user_game(st, device_index, added_app_uids, g_games_cache);
+        append_e_drive_user_games_from_applist(st, pkgs, device_index, added_app_uids, g_games_cache);
     }
 
     if (want_system || want_firmware) {
@@ -2557,17 +2940,30 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
 
     enum retro_eka2l1_install_error mapped = RETRO_EKA2L1_INSTALL_GENERAL_FAILURE;
     if (is_ngage_folder) {
+        ::eka2l1::apa_app_registry installed_reg;
         const auto rc = st.symsys->install_ngage_game_card(path,
-            /*name_cb=*/nullptr, /*progress_cb=*/nullptr);
-        mapped = (rc == ::eka2l1::ngage_game_card_install_success)
-            ? RETRO_EKA2L1_INSTALL_OK
-            : RETRO_EKA2L1_INSTALL_GENERAL_FAILURE;
-        if (out) {
-            out->error = mapped;
-        }
+            /*name_cb=*/nullptr, /*progress_cb=*/nullptr, &installed_reg);
+        mapped = map_ngage_game_card_err(rc);
         if (mapped != RETRO_EKA2L1_INSTALL_OK) {
+            log_ngage_game_card_err(path, rc);
+            if (out) {
+                out->error = mapped;
+            }
             return mapped;
         }
+
+        g_install_game_cache = {};
+        if (!bind_ngage_card_install_result(st, g_install_game_cache, &installed_reg)) {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr] install_game: N-Gage card installed on E: but AppList "
+                "metadata is incomplete — launch via uid may still work after rescan\n");
+            g_install_game_cache.result.error = RETRO_EKA2L1_INSTALL_OK;
+            g_install_game_cache.result.app.is_user_installed = true;
+        }
+        if (out) {
+            *out = g_install_game_cache.result;
+        }
+        return RETRO_EKA2L1_INSTALL_OK;
     } else {
         if (!::eka2l1::common::exists(path_str)) {
             mapped = RETRO_EKA2L1_INSTALL_NOT_EXIST;

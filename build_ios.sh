@@ -305,7 +305,7 @@ is_experimental = "true"
 # Firmware / BIOS
 firmware_count = 0
 
-notes = "(!) Symbian storage root is the path you pass as save_dir (or via retro_eka2l1_set_storage_paths) — it must already contain drives/, roms/, compat/, etc. (copy from standalone EKA2L1 / Android).|(!) Content path: .sis/.n-gage (install+run) or 'uid:0xXXXXXXXX' (launch installed app).|(!) CPU: dyncom default; dynarmic JIT needs iOS 26+ StikDebug."
+notes = "(!) Symbian storage root is the path you pass as save_dir (or via retro_eka2l1_set_storage_paths) — it must already contain drives/, roms/, compat/, etc. (copy from standalone EKA2L1 / Android).|(!) Content path: .sis/.sisx/.n-gage (install+run package; .n-gage = N-Gage 2.0 on S60v3+), a folder (N-Gage 1.0 game-card dump with system/apps/), 'ngage:/abs/folder', or 'uid:0xXXXXXXXX' (launch installed app).|(!) CPU: dyncom default; dynarmic JIT needs iOS 26+ StikDebug."
 
 description = "Port of the EKA2L1 Symbian OS / N-Gage emulator to libretro. Exposes a Symbian-specific extension surface (retro_eka2l1_*) so a custom RetroArch frontend can enumerate installed devices and apps, install ROM/RPKG/SIS images, and launch apps by UID — matching what the EKA2L1 Android client offers. Standard libretro callbacks handle HW OpenGLES3 video, audio_batch and RetroPad input."
 INFO

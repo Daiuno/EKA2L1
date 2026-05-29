@@ -182,4 +182,33 @@ namespace eka2l1::common {
      */
     std::string find_case_sensitive_file_name(const std::string &folder_path, const std::string &insensitive_name,
         const file_type type);
+
+    /**
+     * @brief Resolve a subdirectory under `parent` on case-sensitive filesystems.
+     *
+     * Tries `parent/child_name` first, then case-insensitive directory lookup.
+     * On case-insensitive platforms (Windows) only the direct path is tested.
+     *
+     * @return Resolved absolute/relative directory path, or empty if not found.
+     */
+    std::string resolve_subdirectory_ci(const std::string &parent, const std::string &child_name);
+
+    /**
+     * @brief Find a regular file in `folder_path` by case-insensitive stem + extension.
+     *
+     * Matches `stem` against the filename without extension and `extension` (including
+     * the dot, e.g. ".aif") against the suffix — so `.aif`, `.AIF`, `.Aif` all match.
+     *
+     * @return On-disk filename (not full path), or empty if not found.
+     */
+    std::string find_file_stem_extension_ci(const std::string &folder_path, const std::string &stem,
+        const std::string &extension);
+
+    /**
+     * @brief Resolve `folder_path/stem+extension` to a full path, case-insensitively.
+     *
+     * @return Full path to the file, or empty if not found.
+     */
+    std::string resolve_file_stem_extension_ci(const std::string &folder_path, const std::string &stem,
+        const std::string &extension);
 }

@@ -336,6 +336,8 @@ namespace eka2l1::common {
             if (res != -1) {
                 entry.size = st.st_size;
                 entry.type = get_file_type_from_attrib_platform_specific(st.st_mode);
+            } else {
+                entry.type = FILE_UNKN;
             }
         }
 
@@ -417,24 +419,136 @@ namespace eka2l1::common {
         }
 #endif
 
-        return std::make_unique<standard_dir_iterator>(eka2l1::add_path(path, filter));
+        std::string dir_path = eka2l1::add_path(path, filter);
+
+        // standard_dir_iterator treats the last path component as a wildcard filter when
+        // the path does not end in a separator.  Append '/' for existing directories so
+        // `/game/System/Apps` opens Apps/ (listing 6RBC/…) instead of opening System/
+        // and filtering for an entry literally named "Apps".
+        if (filter.empty() && !dir_path.empty() && !eka2l1::is_separator(dir_path.back()) && is_dir(dir_path)) {
+            dir_path.push_back(eka2l1::get_separator(false));
+        }
+
+        return std::make_unique<standard_dir_iterator>(dir_path);
     }
     
     std::string find_case_sensitive_file_name(const std::string &folder_path, const std::string &insensitive_name, const file_type type) {
         auto ite = make_directory_iterator(folder_path, "");
+        if (!ite->is_valid()) {
+            return {};
+        }
+
         const std::u16string insensitive_name_u16 = common::utf8_to_ucs2(insensitive_name);
+        const std::string folder_base = eka2l1::add_path(folder_path, "");
 
         common::dir_entry entry;
 
         while (ite->next_entry(entry) == 0) {
-            if (type == entry.type) {
-                if (common::compare_ignore_case(common::utf8_to_ucs2(entry.name), insensitive_name_u16) == 0) {
+            if (common::compare_ignore_case(common::utf8_to_ucs2(entry.name), insensitive_name_u16) != 0) {
+                continue;
+            }
+
+            const std::string candidate = eka2l1::add_path(folder_base, entry.name);
+            if (type == FILE_DIRECTORY) {
+                if (is_dir(candidate)) {
                     return entry.name;
                 }
+            } else if (type == FILE_REGULAR) {
+                if (exists(candidate) && !is_dir(candidate)) {
+                    return entry.name;
+                }
+            } else if (type == entry.type) {
+                return entry.name;
             }
         }
 
-        return "";
+        return {};
+    }
+
+    std::string resolve_subdirectory_ci(const std::string &parent, const std::string &child_name) {
+        if (parent.empty() || child_name.empty()) {
+            return {};
+        }
+
+        const std::string direct = eka2l1::add_path(parent, child_name);
+        if (exists(direct) && is_dir(direct)) {
+            return direct;
+        }
+
+        if (!is_platform_case_sensitive()) {
+            return {};
+        }
+
+        const std::string resolved_name = find_case_sensitive_file_name(
+            eka2l1::add_path(parent, ""), child_name, FILE_DIRECTORY);
+        if (resolved_name.empty()) {
+            return {};
+        }
+
+        return eka2l1::add_path(parent, resolved_name);
+    }
+
+    std::string find_file_stem_extension_ci(const std::string &folder_path, const std::string &stem,
+        const std::string &extension) {
+        if (folder_path.empty() || stem.empty() || extension.empty()) {
+            return {};
+        }
+
+        auto ite = make_directory_iterator(folder_path, "");
+        ite->detail = true;
+
+        const std::u16string stem_u16 = common::utf8_to_ucs2(stem);
+        const std::u16string extension_u16 = common::utf8_to_ucs2(extension);
+
+        common::dir_entry entry;
+        while (ite->next_entry(entry) == 0) {
+            if (entry.type != FILE_REGULAR) {
+                continue;
+            }
+
+            const std::size_t dot_pos = entry.name.find_last_of('.');
+            const std::string entry_stem = (dot_pos == std::string::npos)
+                ? entry.name
+                : entry.name.substr(0, dot_pos);
+            const std::string entry_ext = (dot_pos == std::string::npos)
+                ? std::string{}
+                : entry.name.substr(dot_pos);
+
+            if (common::compare_ignore_case(common::utf8_to_ucs2(entry_stem), stem_u16) != 0) {
+                continue;
+            }
+
+            if (common::compare_ignore_case(common::utf8_to_ucs2(entry_ext), extension_u16) != 0) {
+                continue;
+            }
+
+            return entry.name;
+        }
+
+        return {};
+    }
+
+    std::string resolve_file_stem_extension_ci(const std::string &folder_path, const std::string &stem,
+        const std::string &extension) {
+        if (folder_path.empty() || stem.empty() || extension.empty()) {
+            return {};
+        }
+
+        const std::string direct = eka2l1::add_path(folder_path, stem + extension);
+        if (exists(direct)) {
+            return direct;
+        }
+
+        if (!is_platform_case_sensitive()) {
+            return {};
+        }
+
+        const std::string resolved_name = find_file_stem_extension_ci(folder_path, stem, extension);
+        if (resolved_name.empty()) {
+            return {};
+        }
+
+        return eka2l1::add_path(folder_path, resolved_name);
     }
 
     int resize(const std::string &path, const std::uint64_t size) {
@@ -806,27 +920,34 @@ namespace eka2l1::common {
         std::uint64_t total_copied = 0;
 
         auto do_copy_stuffs = [&](const bool is_measuring) {
-            std::stack<std::string> folder_stacks;
+            struct folder_copy_frame {
+                std::string source_rel;
+                std::string dest_rel;
+            };
+
+            std::stack<folder_copy_frame> folder_stacks;
             common::dir_entry entry;
 
-            folder_stacks.push(std::string(1, eka2l1::get_separator()));
+            const std::string root_sep(1, eka2l1::get_separator());
+            folder_stacks.push({ root_sep, root_sep });
 
             while (!folder_stacks.empty()) {
                 if (cancel_cb && cancel_cb()) {
                     break;
                 }
-                if (!is_measuring)
-                    create_directories(eka2l1::add_path(dest_folder_to_reside, folder_stacks.top()));
 
-                const std::string top_path = folder_stacks.top();
+                const folder_copy_frame frame = folder_stacks.top();
+                folder_stacks.pop();
 
-                auto iterator = make_directory_iterator(add_path(target_folder, top_path), "");
+                if (!is_measuring) {
+                    create_directories(eka2l1::add_path(dest_folder_to_reside, frame.dest_rel));
+                }
+
+                auto iterator = make_directory_iterator(add_path(target_folder, frame.source_rel), "");
                 if (!iterator) {
                     return false;
                 }
                 iterator->detail = true;
-
-                folder_stacks.pop();
 
                 while (iterator->next_entry(entry) == 0) {
                     if (cancel_cb && cancel_cb()) {
@@ -836,31 +957,32 @@ namespace eka2l1::common {
                     if ((entry.name == ".") || (entry.name == ".."))
                         continue;
 
-                    std::string name_to_use = entry.name;
+                    std::string dest_name = entry.name;
 
-                    if (!is_measuring) {
+                    if (!is_measuring && (flags & FOLDER_COPY_FLAG_LOWERCASE_NAME)) {
                         const auto lowercased = common::lowercase_string(entry.name);
 
-                        if (flags & FOLDER_COPY_FLAG_LOWERCASE_NAME) {
-                            if (no_copy) {
-                                if (entry.name != lowercased) {
-                                    if (!common::move_file(eka2l1::add_path(iterator->dir_name, entry.name), eka2l1::add_path(iterator->dir_name, lowercased))) {
-                                        return false;
-                                    }
+                        if (no_copy) {
+                            if (entry.name != lowercased) {
+                                if (!common::move_file(eka2l1::add_path(iterator->dir_name, entry.name), eka2l1::add_path(iterator->dir_name, lowercased))) {
+                                    return false;
+                                }
 
-                                    if (progress_cb) {
-                                        total_copied += entry.size;
-                                        progress_cb(total_copied, total_size);
-                                    }
+                                if (progress_cb) {
+                                    total_copied += entry.size;
+                                    progress_cb(total_copied, total_size);
                                 }
                             }
-
-                            name_to_use = lowercased;
                         }
+
+                        dest_name = lowercased;
                     }
 
                     if (entry.type == common::file_type::FILE_DIRECTORY) {
-                        folder_stacks.push(eka2l1::add_path(top_path, name_to_use + eka2l1::get_separator()));
+                        folder_copy_frame child;
+                        child.source_rel = eka2l1::add_path(frame.source_rel, entry.name + eka2l1::get_separator());
+                        child.dest_rel = eka2l1::add_path(frame.dest_rel, dest_name + eka2l1::get_separator());
+                        folder_stacks.push(child);
                     } else {
                         if (is_measuring) {
                             total_size += entry.size;
@@ -870,7 +992,9 @@ namespace eka2l1::common {
                                     continue;
                                 }
 
-                                if (!common::copy_file(eka2l1::add_path(iterator->dir_name, entry.name), eka2l1::add_path(eka2l1::add_path(dest_folder_to_reside, top_path), name_to_use), overwrite_on_file_exist)) {
+                                if (!common::copy_file(eka2l1::add_path(iterator->dir_name, entry.name),
+                                        eka2l1::add_path(eka2l1::add_path(dest_folder_to_reside, frame.dest_rel), dest_name),
+                                        overwrite_on_file_exist)) {
                                     return false;
                                 }
 

@@ -562,7 +562,7 @@ namespace eka2l1 {
 
         void mount(drive_number drv, const drive_media media, std::string path, const std::uint32_t attrib = io_attrib_none);
         zip_mount_error mount_game_zip(drive_number drv, const drive_media media, const std::string &zip_path, const std::uint32_t attrib = io_attrib_none, progress_changed_callback progress_cb = nullptr, cancel_requested_callback cancel_cb = nullptr);
-        ngage_game_card_install_error install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb = nullptr);
+        ngage_game_card_install_error install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb = nullptr, apa_app_registry *out_installed = nullptr);
         ngage_game_card_install_error find_singular_ngage_game(const std::string &system_apps_folder_path, apa_app_registry &result, std::string *app_folder_name_1 = nullptr, std::string *app_folder_name_2 = nullptr);
         bool get_ngage_game_info_mounted(apa_app_registry &result);
 
@@ -913,6 +913,57 @@ namespace eka2l1 {
         return zip_mount_error_none;
     }
 
+    namespace {
+
+    std::string resolve_mounted_e_apps_folder(eka2l1::io_system *io) {
+        if (!io) {
+            return {};
+        }
+
+        if (std::optional<std::u16string> path_apps = io->get_raw_path(u"E:\\system\\apps\\")) {
+            const std::string from_vfs = common::ucs2_to_utf8(*path_apps);
+            if (!from_vfs.empty() && common::is_dir(from_vfs)) {
+                return from_vfs;
+            }
+        }
+
+        if (auto drive_entry = io->get_drive_entry(drive_e)) {
+            const std::string system_folder = common::resolve_subdirectory_ci(drive_entry->real_path, "system");
+            if (!system_folder.empty()) {
+                return common::resolve_subdirectory_ci(system_folder, "apps");
+            }
+        }
+
+        return {};
+    }
+
+    void set_ngage_e_launch_path(apa_app_registry &result, const std::string &app_folder_name) {
+        std::string folder = app_folder_name;
+        if (common::is_platform_case_sensitive()) {
+            folder = common::lowercase_string(folder);
+        }
+
+        result.land_drive = drive_e;
+        result.mandatory_info.app_path = eka2l1::add_path(u"E:\\system\\apps\\",
+            common::utf8_to_ucs2(eka2l1::add_path(folder, folder + ".app")));
+    }
+
+    std::string resolve_e_app_folder_name_after_copy(const std::string &drive_e_system_path,
+        const std::string &hint) {
+        const std::string apps_on_e = common::resolve_subdirectory_ci(drive_e_system_path, "apps");
+        if (!apps_on_e.empty()) {
+            const std::string resolved_name = common::find_case_sensitive_file_name(
+                eka2l1::add_path(apps_on_e, ""), hint, common::FILE_DIRECTORY);
+            if (!resolved_name.empty()) {
+                return resolved_name;
+            }
+        }
+
+        return common::lowercase_string(hint);
+    }
+
+    } // namespace
+
     ngage_game_card_install_error system_impl::find_singular_ngage_game(const std::string &system_apps_folder_path, apa_app_registry &result, std::string *folder_1, std::string *folder_2) {
         std::unique_ptr<common::dir_iterator> apps_folder_ite = common::make_directory_iterator(system_apps_folder_path, "");
         apps_folder_ite->detail = true;
@@ -923,21 +974,24 @@ namespace eka2l1 {
         if (apps_folder_ite->is_valid()) {
             common::dir_entry app_folder_entry;
             while (apps_folder_ite->next_entry(app_folder_entry) == 0) {
-                if (app_folder_entry.type == common::FILE_DIRECTORY) {
-                    if ((app_folder_entry.name == ".") || (app_folder_entry.name == "..") ||
-                        // Blacklist
-                        (common::compare_ignore_case(app_folder_entry.name.c_str(), "Browser") == 0)) {
-                        continue;
-                    }
-                    if (!specific_app.empty()) {
-                        if (specific_app_2.empty()) {
-                            specific_app_2 = app_folder_entry.name;
-                        } else {
-                            return ngage_game_card_more_than_one_data_folder;
-                        }
+                if ((app_folder_entry.name == ".") || (app_folder_entry.name == "..") ||
+                    (common::compare_ignore_case(app_folder_entry.name.c_str(), "Browser") == 0)) {
+                    continue;
+                }
+
+                const std::string entry_path = eka2l1::add_path(system_apps_folder_path, app_folder_entry.name);
+                if (!common::is_dir(entry_path)) {
+                    continue;
+                }
+
+                if (!specific_app.empty()) {
+                    if (specific_app_2.empty()) {
+                        specific_app_2 = app_folder_entry.name;
                     } else {
-                        specific_app = app_folder_entry.name;
+                        return ngage_game_card_more_than_one_data_folder;
                     }
+                } else {
+                    specific_app = app_folder_entry.name;
                 }
             }
 
@@ -964,8 +1018,13 @@ namespace eka2l1 {
             }
         }
 
-        const std::string aif_file = eka2l1::add_path(system_apps_folder_path, eka2l1::add_path(specific_app, specific_app + ".aif"));
-        if (!common::exists(aif_file)) {
+        const std::string app_dir = eka2l1::add_path(system_apps_folder_path, specific_app);
+        if (!common::is_dir(app_dir)) {
+            return ngage_game_card_no_game_data_folder;
+        }
+
+        const std::string aif_file = common::resolve_file_stem_extension_ci(app_dir, specific_app, ".aif");
+        if (aif_file.empty()) {
             return ngage_game_card_no_game_registeration_info;
         }
 
@@ -988,13 +1047,15 @@ namespace eka2l1 {
     }
 
     bool system_impl::get_ngage_game_info_mounted(apa_app_registry &result) {
-        std::optional<std::u16string> path_apps = io_->get_raw_path(u"E:\\system\\apps\\");
-        if (!path_apps.has_value()) {
+        const std::string apps_folder = resolve_mounted_e_apps_folder(io_.get());
+        if (apps_folder.empty()) {
             return false;
         }
 
         std::string folder_1, folder_2;
-        if (!find_singular_ngage_game(common::ucs2_to_utf8(path_apps.value()), result, &folder_1, &folder_2) == ngage_game_card_install_success) {
+        const ngage_game_card_install_error err =
+            find_singular_ngage_game(apps_folder, result, &folder_1, &folder_2);
+        if (err != ngage_game_card_install_success) {
             return false;
         }
 
@@ -1002,34 +1063,18 @@ namespace eka2l1 {
             folder_1 = folder_2;
         }
 
-        result.mandatory_info.app_path = eka2l1::add_path(u"E:\\system\\apps\\", common::utf8_to_ucs2(eka2l1::add_path(folder_1, folder_1 + ".app")));
+        set_ngage_e_launch_path(result, folder_1);
         return true;
     }
 
-    ngage_game_card_install_error system_impl::install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb) {
-        std::string system_folder_path = eka2l1::add_path(folder_path, "\\system\\");
-        if (!common::exists(system_folder_path)) {
-            if (common::is_platform_case_sensitive()) {
-                std::string system_real_name = common::find_case_sensitive_file_name(folder_path + "\\", "system", common::FILE_DIRECTORY);
-                if (system_real_name.empty()) {
-                    return ngage_game_card_no_game_data_folder;
-                }
-                system_folder_path = eka2l1::add_path(folder_path, system_real_name + "\\");
-            } else {
-                return ngage_game_card_no_game_data_folder;
-            }
+    ngage_game_card_install_error system_impl::install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb, apa_app_registry *out_installed) {
+        const std::string system_folder_path = common::resolve_subdirectory_ci(folder_path, "system");
+        if (system_folder_path.empty()) {
+            return ngage_game_card_no_game_data_folder;
         }
-        std::string system_apps_folder_path = eka2l1::add_path(system_folder_path, "\\apps\\");
-        if (!common::exists(system_apps_folder_path)) {
-            if (common::is_platform_case_sensitive()) {
-                std::string apps_real_name = common::find_case_sensitive_file_name(system_folder_path + "\\", "apps", common::FILE_DIRECTORY);
-                if (apps_real_name.empty()) {
-                    return ngage_game_card_no_game_data_folder;
-                }
-                system_apps_folder_path = eka2l1::add_path(system_folder_path, apps_real_name + "\\");
-            } else {
-                return ngage_game_card_no_game_data_folder;
-            }
+
+        const std::string system_apps_folder_path = common::resolve_subdirectory_ci(system_folder_path, "apps");
+        if (system_apps_folder_path.empty()) {
             return ngage_game_card_no_game_data_folder;
         }
 
@@ -1094,17 +1139,28 @@ namespace eka2l1 {
 
         std::uint32_t copied_count = 0;
 
-        common::copy_folder(folder_path, drive_e_path_root, common::is_platform_case_sensitive() ? common::FOLDER_COPY_FLAG_LOWERCASE_NAME : 0, 
+        const std::uint32_t copy_flags = common::is_platform_case_sensitive()
+            ? common::FOLDER_COPY_FLAG_LOWERCASE_NAME
+            : 0;
+
+        if (!common::copy_folder(folder_path, drive_e_path_root, copy_flags,
             [&](const std::size_t copied, const std::size_t total) {
                 if (progress_cb)
                     progress_cb(copied * 100 / total, total_percentage);
-            });
+            })) {
+            return ngage_game_card_general_error;
+        }
 
         // Remove the app registeration file of the original
         if (!specific_app_2.empty()) {
-            const std::string real_aif_remove = eka2l1::add_path(drive_e_path, eka2l1::add_path(
-                    "\\apps\\", eka2l1::add_path(specific_app, specific_app + ".aif")));
-            common::remove(real_aif_remove);
+            const std::string apps_on_e = common::resolve_subdirectory_ci(drive_e_path, "apps");
+            if (!apps_on_e.empty()) {
+                const std::string app_on_e = common::resolve_subdirectory_ci(apps_on_e, specific_app);
+                const std::string aif_on_e = common::resolve_file_stem_extension_ci(app_on_e, specific_app, ".aif");
+                if (!aif_on_e.empty()) {
+                    common::remove(aif_on_e);
+                }
+            }
         }
 
         if (progress_cb)
@@ -1112,29 +1168,46 @@ namespace eka2l1 {
 
         if (!explicit_lib_copy.empty() || !explicit_program_copy.empty()) {
             std::uint32_t percentage_per_explicit_copy = (!explicit_lib_copy.empty() && !explicit_program_copy.empty()) ? 50 : 100;
-            std::uint32_t flags_copy = 0;
-
-            common::is_platform_case_sensitive() ? (flags_copy |= common::FOLDER_COPY_FLAG_LOWERCASE_NAME) : 0;
             std::uint32_t current_perct = 100;
 
-            const std::string app_folder_dest = eka2l1::add_path(eka2l1::add_path(drive_e_path, "apps\\"), specific_app + "\\");
+            std::string launch_folder = specific_app;
+            if (!specific_app_2.empty()) {
+                launch_folder = specific_app_2;
+            }
+
+            const std::string apps_on_e = common::resolve_subdirectory_ci(drive_e_path, "apps");
+            std::string app_folder_dest;
+            if (!apps_on_e.empty()) {
+                app_folder_dest = common::resolve_subdirectory_ci(apps_on_e, launch_folder);
+            }
+            if (app_folder_dest.empty()) {
+                app_folder_dest = eka2l1::add_path(eka2l1::add_path(drive_e_path, "apps\\"),
+                    common::is_platform_case_sensitive()
+                        ? common::lowercase_string(launch_folder)
+                        : launch_folder);
+            }
+            app_folder_dest = eka2l1::add_path(app_folder_dest, "");
 
             if (!explicit_lib_copy.empty()) {
-                common::copy_folder(eka2l1::add_path(system_folder_path, explicit_lib_copy + "\\"), app_folder_dest,
-                                    flags_copy, [&](const std::size_t copied, const std::size_t total) {
+                if (!common::copy_folder(eka2l1::add_path(system_folder_path, explicit_lib_copy + "\\"), app_folder_dest,
+                        copy_flags, [&](const std::size_t copied, const std::size_t total) {
                     if (progress_cb)
                         progress_cb(current_perct + (copied * percentage_per_explicit_copy / total), total_percentage);
-                });
+                })) {
+                    return ngage_game_card_general_error;
+                }
 
                 current_perct += percentage_per_explicit_copy;
             }
 
             if (!explicit_program_copy.empty()) {
-                common::copy_folder(eka2l1::add_path(system_folder_path, explicit_program_copy + "\\"), app_folder_dest,
-                                    flags_copy, [&](const std::size_t copied, const std::size_t total) {
+                if (!common::copy_folder(eka2l1::add_path(system_folder_path, explicit_program_copy + "\\"), app_folder_dest,
+                        copy_flags, [&](const std::size_t copied, const std::size_t total) {
                     if (progress_cb)
                         progress_cb(current_perct + (copied * percentage_per_explicit_copy / total), total_percentage);
-                });
+                })) {
+                    return ngage_game_card_general_error;
+                }
 
                 current_perct += percentage_per_explicit_copy;
             }
@@ -1142,6 +1215,16 @@ namespace eka2l1 {
 
         if (progress_cb)
             progress_cb(total_percentage, total_percentage);
+
+        if (out_installed) {
+            *out_installed = app_reg_temp;
+            std::string launch_folder = specific_app;
+            if (!specific_app_2.empty()) {
+                launch_folder = specific_app_2;
+            }
+            launch_folder = resolve_e_app_folder_name_after_copy(drive_e_path, launch_folder);
+            set_ngage_e_launch_path(*out_installed, launch_folder);
+        }
 
         return ngage_game_card_install_success;
     }
@@ -1427,8 +1510,8 @@ namespace eka2l1 {
         return impl->mount_game_zip(drv, media, zip_path, base_attrib, progress_cb, cancel_cb);
     }
 
-    ngage_game_card_install_error system::install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb) {
-        return impl->install_ngage_game_card(folder_path, game_name_found_cb, progress_cb);
+    ngage_game_card_install_error system::install_ngage_game_card(const std::string &folder_path, std::function<void(std::string)> game_name_found_cb, progress_changed_callback progress_cb, apa_app_registry *out_installed) {
+        return impl->install_ngage_game_card(folder_path, game_name_found_cb, progress_cb, out_installed);
     }
 
     bool system::reset() {

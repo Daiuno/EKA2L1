@@ -31,12 +31,15 @@
  *     retro_load_game("uid:0x12345678");   // or uid://0x12345678
  *
  *   3. `retro_load_game(path)` either:
- *        - takes a regular `.sis|.n-gage|.app` path → install + autorun the
- *          entry app, OR
+ *        - takes a regular `.sis|.sisx|.n-gage|.nge|.app` path → install +
+ *          autorun the entry app (`.n-gage` = N-Gage 2.0 service package on
+ *          EKA2 / S60v3+ firmware), OR
  *        - takes a synthetic path:
  *            `uid:0x10208BAB`        → run an already-installed app by UID.
  *            `pkg:/abs/path.sis`     → install + run.
- *            `ngage:/abs/path`       → run an N-Gage game folder.
+ *            `ngage:/abs/folder`     → install an original N-Gage (1.0 / S60v1)
+ *                                      game-card dump folder (system/apps/…) +
+ *                                      autorun.
  *
  * Threading: all helpers run on the libretro thread (i.e. the thread that
  * called `retro_run` last). Do not call them from a different thread.
@@ -328,13 +331,20 @@ retro_eka2l1_install_rom_ex(const char *rom_path, const char *rpkg_path,
                            retro_eka2l1_install_device_result *out);
 
 /* Auto-detect install target:
- *   - directory → N-Gage 2.0 game card folder
- *   - .sis / .sisx / .n-gage / .nge / .app file → user package (.sis on E:, S80 on D:)
- * On success fills `out->packages` with newly-added removable packages and
- * `out->app` from AppList. The core polls every installed firmware until one
- * yields a non-NULL `app_path` (matching by package UID or install path for
- * S60v1/v2). That firmware is returned in `out->app.compatible_device`.
- * If no firmware can launch the game, returns
+ *   - directory → original N-Gage (1.0 / S60v1) game-card dump folder whose
+ *     root contains `system/apps/<GameName>/<GameName>.aif` (wraps
+ *     `system::install_ngage_game_card`; same as EKA2L1 Android "Install
+ *     N-Gage game" / desktop "Install N-Gage card game"). Requires EKA1
+ *     firmware (e.g. NEM-4 N-Gage, RH-29 QD).
+ *   - .sis / .sisx / .n-gage / .nge / .app file → Symbian install package via
+ *     `install_package` (.sis on E:, S80 on D:). `.n-gage` / `.nge` are the
+ *     N-Gage 2.0 service distribution format (S60v3+ with N-Gage client).
+ * On success fills `out->app` (and `out->packages` for `.sis` installs).
+ *   - SIS / package path: newly-added removable packages plus AppList metadata;
+ *     polls firmware profiles until one exposes a launchable `app_path`.
+ *   - N-Gage card folder: copies to virtual E: then reads the mounted game's
+ *     `.aif` / AppList entry (`out->packages` stays empty — no SIS package).
+ * If no firmware can launch a SIS game, returns
  * `RETRO_EKA2L1_INSTALL_UNSUPPORTED_FIRMWARE` and rolls back the install.
  * `out` may be NULL (error code only). */
 LIBRETRO_EKA2L1_API enum retro_eka2l1_install_error
