@@ -658,17 +658,45 @@ eka2l1::applist_server *resolve_applist(core_state &st) {
         kern->get_by_name<eka2l1::service::server>(sv_name));
 }
 
-bool refresh_applist_registries(core_state &st) {
+bool refresh_applist_registries(core_state &st, bool force_reload = false) {
     auto *alserv = resolve_applist(st);
     auto *io = st.symsys ? st.symsys->get_io_system() : nullptr;
     if (!alserv || !io) {
         return false;
     }
+    if (force_reload) {
+        alserv->clear_registries();
+    }
     // rescan_registries loads AIF icons via FBS; init() must run first to bind
     // fbsserv. Extension-only install paths call rescan directly and would crash
     // in fbs_server::create_bitmap when fbsserv is still nullptr.
     (void)alserv->get_registerations();
-    return alserv->rescan_registries(io);
+    (void)alserv->rescan_registries(io);
+    return true;
+}
+
+bool activate_firmware_profile(core_state &st, std::size_t device_index) {
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    if (!dvc || device_index >= dvc->total()) {
+        return false;
+    }
+
+    const ::eka2l1::device &dev = dvc->get_devices()[device_index];
+    if (!symsys->set_device(static_cast<std::uint8_t>(device_index))) {
+        return false;
+    }
+
+    if (auto *pkgs = symsys->get_packages()) {
+        pkgs->reload_registries();
+    }
+
+    const bool refreshed = refresh_applist_registries(st, true);
+    return refreshed;
 }
 
 // `system_apps` filter, identical to launcher.cpp.
@@ -880,6 +908,68 @@ bool device_eligible_for_old_sis_binding(const ::eka2l1::device &dvc) {
     return is_epocver_eka1(dvc.ver);
 }
 
+enum class sis_install_generation {
+    eka1_old_sis,
+    eka2_new_sis,
+};
+
+bool device_matches_sis_install_generation(const ::eka2l1::device &dvc,
+                                           sis_install_generation generation) {
+    switch (generation) {
+    case sis_install_generation::eka1_old_sis:
+        return device_eligible_for_old_sis_binding(dvc);
+    case sis_install_generation::eka2_new_sis:
+        return device_eligible_for_new_sis_binding(dvc);
+    }
+    return false;
+}
+
+sis_install_generation infer_sis_install_generation(
+        ::eka2l1::manager::packages *pkgs,
+        const std::vector<package_key> *package_keys,
+        std::uint32_t app_uid) {
+    if (pkgs && package_keys) {
+        for (const package_key &key : *package_keys) {
+            auto *obj = pkgs->package(static_cast<::eka2l1::manager::uid>(key.first), key.second);
+            if (!obj) {
+                continue;
+            }
+            if (obj->uid != app_uid) {
+                return sis_install_generation::eka1_old_sis;
+            }
+        }
+    }
+    return sis_install_generation::eka2_new_sis;
+}
+
+const char *sis_generation_label(sis_install_generation generation) {
+    switch (generation) {
+    case sis_install_generation::eka1_old_sis:
+        return "eka1_old_sis";
+    case sis_install_generation::eka2_new_sis:
+        return "eka2_new_sis";
+    }
+    return "unknown";
+}
+
+void sync_install_cache_app_string_fields(install_game_result_cache &cache,
+                                          std::uint32_t uid) {
+    retro_eka2l1_app_entry &e = cache.result.app;
+    if (uid != 0) {
+        e.uid = uid;
+    }
+    e.short_caption = cache.short_caption.empty() ? nullptr : cache.short_caption.c_str();
+    e.long_caption  = cache.long_caption.empty() ? nullptr : cache.long_caption.c_str();
+    e.app_path      = cache.app_path.empty() ? nullptr : cache.app_path.c_str();
+    if (!cache.icon_png.empty()) {
+        e.icon_file      = cache.icon_png.data();
+        e.icon_file_size = cache.icon_png.size();
+    } else {
+        e.icon_file      = nullptr;
+        e.icon_file_size = 0;
+    }
+}
+
 bool has_firmware_matching_sis_type(const std::vector<::eka2l1::device> &devices, bool is_new_sis) {
     for (const auto &dvc : devices) {
         if (is_new_sis ? device_eligible_for_new_sis_binding(dvc)
@@ -917,6 +1007,92 @@ std::u16string normalize_symbian_path_for_match(std::u16string path) {
         } else {
             break;
         }
+    }
+    return path;
+}
+
+bool ends_with_ucs2_ci(const std::u16string &value, const char16_t *suffix);
+
+std::optional<epocver> get_active_device_epocver(::eka2l1::libretro::core_state &st) {
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return std::nullopt;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        return std::nullopt;
+    }
+
+    const std::int32_t active = dvc->get_current_index();
+    if (active < 0 || static_cast<std::size_t>(active) >= dvc->total()) {
+        return std::nullopt;
+    }
+
+    return dvc->get_devices()[static_cast<std::size_t>(active)].ver;
+}
+
+bool active_device_uses_short_native_app_paths(::eka2l1::libretro::core_state &st) {
+    const std::optional<epocver> ver = get_active_device_epocver(st);
+    return ver && *ver >= epocver::epoc95;
+}
+
+bool is_eka2_short_native_executable_path(const std::u16string &path) {
+    const std::u16string norm = normalize_symbian_path_for_match(path);
+    if (norm.size() < 5) {
+        return false;
+    }
+
+    const std::size_t colon = norm.find(u':');
+    if (colon != 1 || colon + 2 >= norm.size() || norm[colon + 1] != u'\\') {
+        return false;
+    }
+
+    if (norm.find(u'\\', colon + 2) != std::u16string::npos) {
+        return false;
+    }
+
+    return ends_with_ucs2_ci(norm, u".exe") || ends_with_ucs2_ci(norm, u".dll");
+}
+
+std::u16string expand_eka2_short_native_executable_path(const std::u16string &path) {
+    if (!is_eka2_short_native_executable_path(path)) {
+        return path;
+    }
+
+    const std::u16string norm = normalize_symbian_path_for_match(path);
+    const char16_t drive = norm[0];
+    const std::u16string filename = norm.substr(3);
+    return std::u16string(1, drive) + u":\\system\\programs\\" + filename;
+}
+
+bool symbian_path_filenames_equal_ci(const std::u16string &lhs, const std::u16string &rhs) {
+    const std::u16string a =
+        ::eka2l1::common::lowercase_ucs2_string(::eka2l1::filename(lhs, true));
+    const std::u16string b =
+        ::eka2l1::common::lowercase_ucs2_string(::eka2l1::filename(rhs, true));
+    return !a.empty() && a == b;
+}
+
+bool symbian_path_drives_equal_ci(const std::u16string &lhs, const std::u16string &rhs) {
+    if (lhs.size() < 2 || rhs.size() < 2) {
+        return false;
+    }
+    if (lhs[1] != u':' || rhs[1] != u':') {
+        return false;
+    }
+    const char16_t a = static_cast<char16_t>(
+        std::tolower(static_cast<unsigned char>(lhs[0])));
+    const char16_t b = static_cast<char16_t>(
+        std::tolower(static_cast<unsigned char>(rhs[0])));
+    return a == b;
+}
+
+std::u16string resolve_app_path_for_display(::eka2l1::libretro::core_state &st,
+                                            const std::u16string &path) {
+    if (active_device_uses_short_native_app_paths(st) &&
+        is_eka2_short_native_executable_path(path)) {
+        return expand_eka2_short_native_executable_path(path);
     }
     return path;
 }
@@ -993,6 +1169,50 @@ std::u16string extract_old_sis_launch_hint(const ::eka2l1::loader::sis_old &sold
     return hint;
 }
 
+// Mirror `extract_old_sis_launch_hint` using persisted package file targets.
+std::u16string extract_launch_hint_from_package(const ::eka2l1::package::object &pkg) {
+    const ::eka2l1::package::file_description *best_app = nullptr;
+    const ::eka2l1::package::file_description *best_programs_exe = nullptr;
+    const ::eka2l1::package::file_description *best_exe = nullptr;
+
+    for (const auto &desc : pkg.file_descriptions) {
+        if (desc.target.empty()) {
+            continue;
+        }
+        if (ends_with_ucs2_ci(desc.target, u".app")) {
+            best_app = &desc;
+            break;
+        }
+        if (!ends_with_ucs2_ci(desc.target, u".exe")) {
+            continue;
+        }
+
+        const std::u16string lower =
+            ::eka2l1::common::lowercase_ucs2_string(desc.target);
+        if (lower.find(u"\\system\\programs\\") != std::u16string::npos) {
+            if (!best_programs_exe) {
+                best_programs_exe = &desc;
+            }
+            continue;
+        }
+        if (!best_exe) {
+            best_exe = &desc;
+        }
+    }
+
+    const ::eka2l1::package::file_description *pick = best_app ? best_app
+        : (best_programs_exe ? best_programs_exe : best_exe);
+    if (!pick) {
+        return {};
+    }
+
+    std::u16string hint = pick->target;
+    if (!hint.empty() && hint[0] == u'!') {
+        hint[0] = u'e';
+    }
+    return hint;
+}
+
 bool parse_old_sis_install_identity(const std::string &path, std::uint32_t &package_uid,
                                     std::u16string &launch_hint) {
     package_uid = 0;
@@ -1028,8 +1248,8 @@ bool fill_app_entry_for_uid(::eka2l1::libretro::core_state &st, std::uint32_t ui
     } else if (cache.long_caption.empty() && !cache.short_caption.empty()) {
         cache.long_caption = cache.short_caption;
     }
-    cache.app_path = ::eka2l1::common::ucs2_to_utf8(
-        reg->mandatory_info.app_path.to_std_string(nullptr));
+    cache.app_path = ::eka2l1::common::ucs2_to_utf8(resolve_app_path_for_display(st,
+        reg->mandatory_info.app_path.to_std_string(nullptr)));
     cache.icon_png.clear();
     decode_app_icon_png(st, alserv, *reg, cache.icon_png);
 
@@ -1050,6 +1270,181 @@ bool fill_app_entry_for_uid(::eka2l1::libretro::core_state &st, std::uint32_t ui
     e.is_hidden     = reg->caps.is_hidden;
     e.is_user_installed = false;
     return true;
+}
+
+bool try_fill_captions_from_package_keys(::eka2l1::manager::packages *pkgs,
+                                         const std::vector<package_key> &package_keys,
+                                         install_game_result_cache &cache,
+                                         const char *context_label) {
+    if (!pkgs) {
+        return false;
+    }
+
+    for (const package_key &key : package_keys) {
+        auto *obj = pkgs->package(static_cast<::eka2l1::manager::uid>(key.first), key.second);
+        if (!obj) {
+            continue;
+        }
+        const std::string name = ::eka2l1::common::ucs2_to_utf8(obj->package_name);
+        if (is_text_empty(name)) {
+            continue;
+        }
+        cache.short_caption = name;
+        cache.long_caption  = name;
+        sync_install_cache_app_string_fields(cache, cache.result.app.uid);
+        return true;
+    }
+    return false;
+}
+
+// Same firmware sweep as bind_old_sis_install_result / bind_new_sis_install_result:
+// walk every SIS-eligible profile until AppList yields captions. Unlike bind_*, we
+// keep the query firmware's app_path/icon when already known.
+bool resolve_app_captions_via_sis_firmware_traversal(
+        ::eka2l1::libretro::core_state &st,
+        std::uint32_t app_uid,
+        sis_install_generation generation,
+        std::size_t query_device_index,
+        install_game_result_cache &cache) {
+    if (!is_text_empty(cache.short_caption) && !is_text_empty(cache.long_caption)) {
+        return true;
+    }
+
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        return false;
+    }
+
+    const std::string query_app_path = cache.app_path;
+    std::vector<std::uint8_t> query_icon = cache.icon_png;
+
+    const auto &devices = dvc->get_devices();
+    const std::size_t device_count = devices.size();
+    bool enriched = false;
+    std::size_t eligible_count = 0;
+    std::size_t tried_count = 0;
+
+    for (std::size_t i = 0; i < device_count; ++i) {
+        if (!device_matches_sis_install_generation(devices[i], generation)) {
+            continue;
+        }
+        ++eligible_count;
+
+        if (!activate_firmware_profile(st, i)) {
+            continue;
+        }
+        ++tried_count;
+
+        install_game_result_cache peer{};
+        if (!fill_app_entry_for_uid(st, app_uid, peer)) {
+            continue;
+        }
+        
+        if (is_text_empty(peer.short_caption) && is_text_empty(peer.long_caption)) {
+            continue;
+        }
+
+        cache.short_caption = peer.short_caption;
+        cache.long_caption  = peer.long_caption;
+        if (cache.short_caption.empty() && !cache.long_caption.empty()) {
+            cache.short_caption = cache.long_caption;
+        } else if (cache.long_caption.empty() && !cache.short_caption.empty()) {
+            cache.long_caption = cache.short_caption;
+        }
+        if (cache.icon_png.empty() && !peer.icon_png.empty()) {
+            cache.icon_png = std::move(peer.icon_png);
+        }
+        enriched = true;
+        break;
+    }
+
+    if (query_device_index < device_count) {
+        activate_firmware_profile(st, query_device_index);
+    }
+
+    if (!query_app_path.empty()) {
+        cache.app_path = query_app_path;
+    }
+    if (!query_icon.empty()) {
+        cache.icon_png = std::move(query_icon);
+    }
+
+    if (enriched) {
+        sync_install_cache_app_string_fields(cache, app_uid);
+    }
+
+    return enriched;
+}
+
+bool fill_captions_from_bound_packages(::eka2l1::libretro::core_state &st,
+                                       ::eka2l1::manager::packages *pkgs,
+                                       const std::vector<package_key> &package_keys,
+                                       sis_install_generation generation,
+                                       std::size_t query_device_index,
+                                       install_game_result_cache &cache) {
+    if (!is_text_empty(cache.short_caption) && !is_text_empty(cache.long_caption)) {
+        return false;
+    }
+
+    if (try_fill_captions_from_package_keys(pkgs, package_keys, cache, "query_firmware")) {
+        return true;
+    }
+
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        return false;
+    }
+
+    const auto &devices = dvc->get_devices();
+    const std::size_t device_count = devices.size();
+    for (std::size_t i = 0; i < device_count; ++i) {
+        if (i == query_device_index) {
+            continue;
+        }
+        if (!device_matches_sis_install_generation(devices[i], generation)) {
+            continue;
+        }
+        if (!activate_firmware_profile(st, i)) {
+            continue;
+        }
+
+        auto *peer_pkgs = symsys->get_packages();
+        if (try_fill_captions_from_package_keys(peer_pkgs, package_keys, cache,
+                "peer_firmware")) {
+            if (query_device_index < device_count) {
+                activate_firmware_profile(st, query_device_index);
+            }
+            return true;
+        }
+    }
+
+    if (query_device_index < device_count) {
+        activate_firmware_profile(st, query_device_index);
+    }
+    return false;
+}
+
+void apply_slot_package_name_caption_fallback(game_slot_cache &slot) {
+    if (!is_text_empty(slot.short_caption) || !is_text_empty(slot.long_caption)) {
+        return;
+    }
+    for (const retro_eka2l1_install_game_package &pkg : slot.packages) {
+        if (pkg.package_name && !is_text_empty(pkg.package_name)) {
+            slot.short_caption = pkg.package_name;
+            slot.long_caption  = pkg.package_name;
+            return;
+        }
+    }
 }
 
 bool fill_app_stub_from_package(::eka2l1::manager::packages *pkgs, std::uint32_t uid,
@@ -1107,8 +1502,8 @@ bool fill_app_entry_from_registry(::eka2l1::libretro::core_state &st,
     } else if (cache.long_caption.empty() && !cache.short_caption.empty()) {
         cache.long_caption = cache.short_caption;
     }
-    cache.app_path = ::eka2l1::common::ucs2_to_utf8(
-        reg.mandatory_info.app_path.to_std_string(nullptr));
+    cache.app_path = ::eka2l1::common::ucs2_to_utf8(resolve_app_path_for_display(st,
+        reg.mandatory_info.app_path.to_std_string(nullptr)));
     cache.icon_png.clear();
 
     if (auto *alserv = resolve_applist(st)) {
@@ -1196,13 +1591,10 @@ bool bind_ngage_card_install_result(::eka2l1::libretro::core_state &st,
 
 bool fill_app_entry_for_uid_across_devices(::eka2l1::libretro::core_state &st,
                                            std::uint32_t uid,
-                                           install_game_result_cache &cache) {
-    if (fill_app_entry_for_uid(st, uid, cache)) {
-        return true;
-    }
-
+                                           install_game_result_cache &cache,
+                                           sis_install_generation generation) {
     auto *symsys = st.symsys.get();
-    if (!symsys || !st.config) {
+    if (!symsys) {
         return false;
     }
 
@@ -1211,26 +1603,101 @@ bool fill_app_entry_for_uid_across_devices(::eka2l1::libretro::core_state &st,
         return false;
     }
 
-    const std::uint8_t saved_device = static_cast<std::uint8_t>(st.config->device);
+    const std::int32_t query_device = dvc->get_current_index();
+    if (query_device < 0) {
+        return false;
+    }
+
     const std::size_t device_count = dvc->total();
+    bool found = false;
 
     for (std::size_t i = 0; i < device_count; ++i) {
-        if (static_cast<std::uint8_t>(i) == saved_device) {
+        if (static_cast<std::int32_t>(i) == query_device) {
             continue;
         }
-        if (!symsys->set_device(static_cast<std::uint8_t>(i))) {
+
+        const ::eka2l1::device &dev = dvc->get_devices()[i];
+        if (!device_matches_sis_install_generation(dev, generation)) {
             continue;
         }
-        if (fill_app_entry_for_uid(st, uid, cache)) {
-            symsys->set_device(saved_device);
-            return true;
+
+        if (!activate_firmware_profile(st, i)) {
+            continue;
+        }
+
+        install_game_result_cache peer{};
+        if (!fill_app_entry_for_uid(st, uid, peer)) {
+            continue;
+        }
+
+        if (!found) {
+            cache = std::move(peer);
+            found = true;
+            continue;
+        }
+
+        if ((is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption)) &&
+            (!is_text_empty(peer.short_caption) || !is_text_empty(peer.long_caption))) {
+            cache.short_caption = peer.short_caption;
+            cache.long_caption  = peer.long_caption;
+        } else if (is_text_empty(cache.short_caption) && !is_text_empty(peer.short_caption)) {
+            cache.short_caption = peer.short_caption;
+        } else if (is_text_empty(cache.long_caption) && !is_text_empty(peer.long_caption)) {
+            cache.long_caption = peer.long_caption;
+        }
+        if (cache.icon_png.empty() && !peer.icon_png.empty()) {
+            cache.icon_png = std::move(peer.icon_png);
+        }
+        if (is_text_empty(cache.app_path) && !is_text_empty(peer.app_path)) {
+            cache.app_path = peer.app_path;
         }
     }
 
-    if (saved_device < device_count) {
-        symsys->set_device(saved_device);
+    if (static_cast<std::size_t>(query_device) < device_count) {
+        activate_firmware_profile(st, static_cast<std::size_t>(query_device));
     }
-    return false;
+
+    if (!found) {
+        return false;
+    }
+
+    sync_install_cache_app_string_fields(cache, uid);
+    return true;
+}
+
+bool fill_user_game_app_metadata(::eka2l1::libretro::core_state &st,
+                                 ::eka2l1::manager::packages *pkgs,
+                                 std::uint32_t app_uid,
+                                 const std::vector<package_key> &package_keys,
+                                 std::size_t query_device_index,
+                                 install_game_result_cache &cache) {
+    const sis_install_generation generation =
+        infer_sis_install_generation(pkgs, &package_keys, app_uid);
+
+    const bool have_reg = fill_app_entry_for_uid(st, app_uid, cache);
+    if (!have_reg) {
+        if (!fill_app_entry_for_uid_across_devices(st, app_uid, cache, generation)) {
+            return false;
+        }
+    }
+
+    if (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption)) {
+        resolve_app_captions_via_sis_firmware_traversal(st, app_uid, generation,
+            query_device_index, cache);
+    } else {
+    }
+
+    if (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption)) {
+        fill_captions_from_bound_packages(st, pkgs, package_keys, generation,
+            query_device_index, cache);
+    }
+
+    sync_install_cache_app_string_fields(cache, app_uid);
+
+    if (is_text_empty(cache.app_path)) {
+        return false;
+    }
+    return true;
 }
 
 std::set<package_key> diff_new_package_keys(const std::set<package_key> &before,
@@ -1446,10 +1913,46 @@ std::u16string symbian_install_root_key(const std::u16string &path) {
     return dir;
 }
 
+// Reject shared/shallow install roots (e.g. `e:\system\apps`) that would match
+// every game under E:\system\apps\<name>\ when doing prefix overlap.
+bool symbian_install_root_key_is_specific_enough(const std::u16string &path_or_root) {
+    const std::u16string root = symbian_install_root_key(path_or_root);
+    if (root.empty()) {
+        return false;
+    }
+
+    const std::u16string lower = ::eka2l1::common::lowercase_ucs2_string(root);
+    static const char16_t *const apps_marker = u"\\system\\apps\\";
+    const std::size_t pos = lower.find(apps_marker);
+    if (pos == std::u16string::npos) {
+        return false;
+    }
+
+    const std::size_t after = pos + std::char_traits<char16_t>::length(apps_marker);
+    if (after >= lower.size()) {
+        return false;
+    }
+
+    const std::size_t next_sep = lower.find(u'\\', after);
+    const std::size_t name_len = (next_sep == std::u16string::npos)
+        ? (lower.size() - after)
+        : (next_sep - after);
+    return name_len > 0;
+}
+
+bool symbian_install_root_key_is_drive_only(const std::u16string &path_or_root) {
+    const std::u16string root = symbian_install_root_key(path_or_root);
+    return root.size() == 3 && root[1] == u':' && root[2] == u'\\';
+}
+
 bool symbian_install_roots_overlap(const std::u16string &lhs, const std::u16string &rhs) {
     const std::u16string a = symbian_install_root_key(lhs);
     const std::u16string b = symbian_install_root_key(rhs);
     if (a.empty() || b.empty()) {
+        return false;
+    }
+    if (symbian_install_root_key_is_drive_only(a) ||
+        symbian_install_root_key_is_drive_only(b)) {
         return false;
     }
     if (a == b) {
@@ -1463,6 +1966,15 @@ bool symbian_install_roots_overlap(const std::u16string &lhs, const std::u16stri
            (b.size() == a.size() || b[a.size()] == u'\\' || b[a.size()] == u'/');
 }
 
+bool symbian_install_roots_overlap_for_eka1_binding(const std::u16string &lhs,
+                                                    const std::u16string &rhs) {
+    if (!symbian_install_root_key_is_specific_enough(lhs) ||
+        !symbian_install_root_key_is_specific_enough(rhs)) {
+        return false;
+    }
+    return symbian_install_roots_overlap(lhs, rhs);
+}
+
 bool symbian_paths_match_for_launch_hint(const std::u16string &app_path,
                                          const std::u16string &launch_hint) {
     if (app_path.empty() || launch_hint.empty()) {
@@ -1473,18 +1985,58 @@ bool symbian_paths_match_for_launch_hint(const std::u16string &app_path,
     if (normalized_app == normalized_hint) {
         return true;
     }
-    return symbian_install_roots_overlap(normalized_app, normalized_hint);
+    if (symbian_install_roots_overlap(normalized_app, normalized_hint)) {
+        return true;
+    }
+
+    // Symbian^3 / Belle store AppList paths as E:\name.exe while package
+    // registries retain E:\system\programs\name.exe (see read_mandatory_info).
+    if (is_eka2_short_native_executable_path(normalized_app) &&
+        symbian_path_filenames_equal_ci(normalized_app, normalized_hint) &&
+        symbian_path_drives_equal_ci(normalized_app, normalized_hint)) {
+        return true;
+    }
+    if (is_eka2_short_native_executable_path(normalized_hint) &&
+        symbian_path_filenames_equal_ci(normalized_app, normalized_hint) &&
+        symbian_path_drives_equal_ci(normalized_app, normalized_hint)) {
+        return true;
+    }
+
+    const std::u16string expanded_app =
+        expand_eka2_short_native_executable_path(normalized_app);
+    if (expanded_app != normalized_app && expanded_app == normalized_hint) {
+        return true;
+    }
+
+    return false;
 }
 
 bool package_overlaps_app_registry(const ::eka2l1::package::object &pkg,
-                                   ::eka2l1::apa_app_registry &reg) {
+                                   ::eka2l1::apa_app_registry &reg,
+                                   bool eka1_binding) {
     const std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
     if (app_path.empty()) {
         return false;
     }
 
+    const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
+    if (!launch_hint.empty()) {
+        return symbian_paths_match_for_launch_hint(app_path, launch_hint);
+    }
+
     for (const auto &desc : pkg.file_descriptions) {
-        if (symbian_install_roots_overlap(desc.target, app_path)) {
+        if (desc.target.empty()) {
+            continue;
+        }
+        if (!ends_with_ucs2_ci(desc.target, u".app") &&
+            !ends_with_ucs2_ci(desc.target, u".aif") &&
+            !ends_with_ucs2_ci(desc.target, u".exe")) {
+            continue;
+        }
+        const bool overlaps = eka1_binding
+            ? symbian_install_roots_overlap_for_eka1_binding(desc.target, app_path)
+            : symbian_install_roots_overlap(desc.target, app_path);
+        if (overlaps) {
             return true;
         }
     }
@@ -1512,16 +2064,83 @@ std::uint32_t find_app_uid_by_launch_hint(::eka2l1::libretro::core_state &st,
         return 0;
     }
 
+    const bool short_paths = active_device_uses_short_native_app_paths(st);
+
     for (auto &reg : alserv->get_registerations()) {
         if (!app_registry_has_launch_path(reg)) {
             continue;
         }
-        const std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
+        std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
+        if (short_paths) {
+            app_path = resolve_app_path_for_display(st, app_path);
+        }
         if (symbian_paths_match_for_launch_hint(app_path, launch_hint)) {
+            return reg.mandatory_info.uid;
+        }
+        // Package registries often list c:\private\{uid}\game.exe while AppList on
+        // Symbian^3 / Belle stores the shortened e:\game.exe launch path.
+        if (short_paths &&
+            symbian_path_filenames_equal_ci(app_path, launch_hint)) {
             return reg.mandatory_info.uid;
         }
     }
     return 0;
+}
+
+bool is_active_device_eka1(::eka2l1::libretro::core_state &st) {
+    auto *symsys = st.symsys.get();
+    if (!symsys) {
+        return false;
+    }
+
+    auto *dvc = symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        return false;
+    }
+
+    const std::int32_t active = dvc->get_current_index();
+    if (active < 0 || static_cast<std::size_t>(active) >= dvc->total()) {
+        return false;
+    }
+
+    return is_epocver_eka1(dvc->get_devices()[static_cast<std::size_t>(active)].ver);
+}
+
+bool package_confirms_app_uid_binding(::eka2l1::libretro::core_state &st,
+                                      const ::eka2l1::package::object &pkg,
+                                      std::uint32_t app_uid) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return false;
+    }
+
+    auto *reg = alserv->get_registration(app_uid);
+    if (!reg || !app_registry_has_launch_path(*reg)) {
+        return false;
+    }
+
+    // EKA2 installs register the same UID in package manager and AppList.
+    if (!is_active_device_eka1(st) && pkg.uid == app_uid) {
+        return true;
+    }
+
+    const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
+    if (launch_hint.empty()) {
+        return true;
+    }
+
+    const std::u16string app_path = resolve_app_path_for_display(st,
+        reg->mandatory_info.app_path.to_std_string(nullptr));
+    if (symbian_paths_match_for_launch_hint(app_path, launch_hint)) {
+        return true;
+    }
+
+    if (active_device_uses_short_native_app_paths(st) &&
+        symbian_path_filenames_equal_ci(app_path, launch_hint)) {
+        return true;
+    }
+
+    return false;
 }
 
 std::vector<package_key> collect_old_sis_bind_package_candidates(
@@ -1572,17 +2191,37 @@ std::uint32_t find_app_uid_for_package(::eka2l1::libretro::core_state &st,
         return 0;
     }
 
-    if (auto *reg = alserv->get_registration(pkg.uid)) {
-        if (app_registry_has_launch_path(*reg)) {
-            return reg->mandatory_info.uid;
+    const bool eka1 = is_active_device_eka1(st);
+
+    if (eka1) {
+        const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
+        if (!launch_hint.empty()) {
+            if (const std::uint32_t uid = find_app_uid_by_launch_hint(st, launch_hint)) {
+                return uid;
+            }
         }
+    } else {
+        if (auto *reg = alserv->get_registration(pkg.uid)) {
+            if (app_registry_has_launch_path(*reg)) {
+                return reg->mandatory_info.uid;
+            }
+        }
+
+        const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
+        if (!launch_hint.empty()) {
+            if (const std::uint32_t uid = find_app_uid_by_launch_hint(st, launch_hint)) {
+                return uid;
+            }
+        }
+
+        return 0;
     }
 
     for (auto &reg : alserv->get_registerations()) {
         if (!app_registry_has_launch_path(reg)) {
             continue;
         }
-        if (package_overlaps_app_registry(pkg, reg)) {
+        if (package_overlaps_app_registry(pkg, reg, eka1)) {
             return reg.mandatory_info.uid;
         }
     }
@@ -1699,6 +2338,8 @@ std::vector<bound_user_game_group> collect_bound_user_game_groups(
         return {};
     }
 
+    const bool eka1 = is_active_device_eka1(st);
+
     for (const auto &[uid_key, pkg] : *pkgs) {
         if (!pkg.is_removable) {
             continue;
@@ -1706,6 +2347,17 @@ std::vector<bound_user_game_group> collect_bound_user_game_groups(
 
         const std::uint32_t app_uid = find_app_uid_for_package(st, pkg);
         if (app_uid == 0) {
+            continue;
+        }
+
+        // Launch-hint cross-check is required on EKA1 where package UID != app UID.
+        // On EKA2 (incl. Belle) pkg.uid == app_uid is authoritative; confirmation
+        // only applies when those UIDs differ (patches / edge cases).
+        if (eka1 && !package_confirms_app_uid_binding(st, pkg, app_uid)) {
+            continue;
+        }
+        if (!eka1 && pkg.uid != app_uid &&
+            !package_confirms_app_uid_binding(st, pkg, app_uid)) {
             continue;
         }
 
@@ -1758,10 +2410,9 @@ bool bind_new_sis_install_result(::eka2l1::libretro::core_state &st, std::uint32
         if (!device_eligible_for_new_sis_binding(devices[i])) {
             continue;
         }
-        if (!symsys->set_device(static_cast<std::uint8_t>(i))) {
+        if (!activate_firmware_profile(st, i)) {
             continue;
         }
-        refresh_applist_registries(st);
 
         if (!pkgs->package(static_cast<::eka2l1::manager::uid>(package_uid), 0)) {
             continue;
@@ -1813,10 +2464,9 @@ bool bind_old_sis_install_result(::eka2l1::libretro::core_state &st,
         if (!device_eligible_for_old_sis_binding(devices[i])) {
             continue;
         }
-        if (!symsys->set_device(static_cast<std::uint8_t>(i))) {
+        if (!activate_firmware_profile(st, i)) {
             continue;
         }
-        refresh_applist_registries(st);
 
         for (const package_key &candidate : package_candidates) {
             auto *pkg = pkgs->package(static_cast<::eka2l1::manager::uid>(candidate.first),
@@ -2086,10 +2736,30 @@ enum retro_eka2l1_install_error map_package_install_result(
 
 bool fill_install_game_app_metadata(core_state &st, ::eka2l1::manager::packages *pkgs,
                                     std::uint32_t uid, install_game_result_cache &cache) {
-    if (fill_app_entry_for_uid(st, uid, cache)) {
-        return true;
+    auto *dvc = st.symsys ? st.symsys->get_device_manager() : nullptr;
+    const std::size_t query_device_index = dvc && dvc->get_current_index() >= 0
+        ? static_cast<std::size_t>(dvc->get_current_index())
+        : 0;
+
+    const sis_install_generation generation = is_active_device_eka1(st)
+        ? sis_install_generation::eka1_old_sis
+        : sis_install_generation::eka2_new_sis;
+
+    const bool have_reg = fill_app_entry_for_uid(st, uid, cache);
+    if (have_reg) {
+        if (is_text_empty(cache.short_caption) || is_text_empty(cache.long_caption)) {
+            resolve_app_captions_via_sis_firmware_traversal(st, uid, generation,
+                query_device_index, cache);
+        }
+        if (is_text_empty(cache.short_caption) && is_text_empty(cache.long_caption) &&
+            fill_app_stub_from_package(pkgs, uid, cache)) {
+            return true;
+        }
+        return !is_text_empty(cache.app_path) ||
+               !is_text_empty(cache.short_caption) ||
+               !is_text_empty(cache.long_caption);
     }
-    if (fill_app_entry_for_uid_across_devices(st, uid, cache)) {
+    if (fill_app_entry_for_uid_across_devices(st, uid, cache, generation)) {
         return true;
     }
     if (fill_app_stub_from_package(pkgs, uid, cache)) {
@@ -2404,6 +3074,7 @@ using ::eka2l1::libretro::purge_orphan_package_if_needed;
 using ::eka2l1::libretro::purge_stale_removable_packages;
 using ::eka2l1::libretro::read_sis_primary_uid;
 using ::eka2l1::libretro::refresh_applist_registries;
+using ::eka2l1::libretro::activate_firmware_profile;
 using ::eka2l1::libretro::sis_payload_stats;
 using ::eka2l1::libretro::sis_type_label;
 using ::eka2l1::libretro::uninstall_package_uid;
@@ -2690,7 +3361,7 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
     }
 
     const std::uint8_t saved_device = static_cast<std::uint8_t>(st.config->device);
-    if (!st.symsys->set_device(static_cast<std::uint8_t>(device_index))) {
+    if (!activate_firmware_profile(st, device_index)) {
         if (out_count) {
             *out_count = 0;
         }
@@ -2698,14 +3369,10 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
     }
 
     auto *pkgs = st.symsys->get_packages();
-
-    // Rescan from disk — extension calls may reuse a live engine session where
-    // stage_two_done is already true and load_registries() would be skipped.
-    if (pkgs) {
-        pkgs->reload_registries();
+    {
+        const auto &devs = dvc->get_devices();
     }
 
-    refresh_applist_registries(st);
     purge_stale_removable_packages(st);
 
     std::uint32_t kinds = app_kinds;
@@ -2728,16 +3395,15 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
         g_games_cache.slots.reserve(bound_groups.size());
         for (const auto &group : bound_groups) {
             install_game_result_cache cache{};
-            if (!fill_app_entry_for_uid(st, group.app_uid, cache)) {
-                continue;
-            }
-            if (is_text_empty(cache.app_path)) {
+            if (!fill_user_game_app_metadata(st, pkgs, group.app_uid, group.package_keys,
+                    device_index, cache)) {
                 continue;
             }
             if (group.package_keys.empty()) {
                 continue;
             }
 
+            pkgs = st.symsys->get_packages();
             game_slot_cache slot{};
             apply_install_cache_to_game_slot(cache, slot);
             slot.entry.app.is_user_installed = true;
@@ -2745,6 +3411,7 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
             if (slot.packages.empty()) {
                 continue;
             }
+            apply_slot_package_name_caption_fallback(slot);
             fill_compatible_device_into_game_slot(st, device_index, slot);
             added_app_uids.insert(group.app_uid);
             g_games_cache.slots.push_back(std::move(slot));
@@ -2781,6 +3448,9 @@ retro_eka2l1_get_games(uint32_t device_index, uint32_t app_kinds, uint32_t *out_
 
     g_games_cache.entries.reserve(g_games_cache.slots.size());
     for (auto &slot : g_games_cache.slots) {
+        // slots may have reallocated since finalize_game_slot_pointers was last
+        // called; refresh c_str pointers before copying into entries.
+        finalize_game_slot_pointers(slot);
         g_games_cache.entries.push_back(slot.entry);
     }
 

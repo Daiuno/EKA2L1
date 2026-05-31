@@ -339,6 +339,8 @@ namespace eka2l1 {
 
         bool rescan_registries(eka2l1::io_system *io);
 
+        void clear_registries();
+
         /**
          * \brief Get an app registeration
          * 

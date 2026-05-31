@@ -461,6 +461,11 @@ namespace eka2l1 {
         }
     }
 
+    void applist_server::clear_registries() {
+        const std::lock_guard<std::mutex> guard(list_access_mut_);
+        regs.clear();
+    }
+
     bool applist_server::rescan_registries(eka2l1::io_system *io) {
         LOG_INFO(SERVICE_APPLIST, "Loading app registries");
 
