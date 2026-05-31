@@ -2021,7 +2021,9 @@ bool package_overlaps_app_registry(const ::eka2l1::package::object &pkg,
 
     const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
     if (!launch_hint.empty()) {
-        return symbian_paths_match_for_launch_hint(app_path, launch_hint);
+        if (symbian_paths_match_for_launch_hint(app_path, launch_hint)) {
+            return true;
+        }
     }
 
     for (const auto &desc : pkg.file_descriptions) {
@@ -2106,6 +2108,101 @@ bool is_active_device_eka1(::eka2l1::libretro::core_state &st) {
     return is_epocver_eka1(dvc->get_devices()[static_cast<std::size_t>(active)].ver);
 }
 
+std::uint32_t find_visible_app_uid_by_package_launch_basenames(
+        ::eka2l1::libretro::core_state &st,
+        const ::eka2l1::package::object &pkg);
+std::uint32_t find_visible_programs_launcher_for_hidden_package(
+        ::eka2l1::libretro::core_state &st,
+        const ::eka2l1::package::object &pkg);
+
+bool is_multi_exe_split_launch_package(::eka2l1::libretro::core_state &st,
+                                       const ::eka2l1::package::object &pkg) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return false;
+    }
+
+    const std::string pkg_name = ::eka2l1::common::lowercase_string(
+        ::eka2l1::common::ucs2_to_utf8(pkg.package_name));
+    if (pkg_name.find("n-gage") != std::string::npos) {
+        return true;
+    }
+
+    auto *pkg_reg = alserv->get_registration(pkg.uid);
+    if (!pkg_reg || !pkg_reg->caps.is_hidden) {
+        return false;
+    }
+
+    const std::string stub_base = ::eka2l1::common::lowercase_string(
+        ::eka2l1::common::ucs2_to_utf8(
+            ::eka2l1::filename(pkg_reg->mandatory_info.app_path.to_std_string(nullptr), true)));
+    if (stub_base.empty()) {
+        return false;
+    }
+
+    char uid_token_lower[16];
+    char uid_token_upper[16];
+    std::snprintf(uid_token_lower, sizeof(uid_token_lower), "%08x", pkg.uid);
+    std::snprintf(uid_token_upper, sizeof(uid_token_upper), "%08X", pkg.uid);
+
+    // N-Gage 2.0 pattern: hidden ngiplay{UID}.exe stub at the package UID.
+    if (stub_base.find("ngiplay") != std::string::npos &&
+        (stub_base.find(uid_token_lower) != std::string::npos ||
+         stub_base.find(uid_token_upper) != std::string::npos)) {
+        return true;
+    }
+
+    return false;
+}
+
+std::uint32_t resolve_split_launch_app_uid_for_package(
+        ::eka2l1::libretro::core_state &st,
+        const ::eka2l1::package::object &pkg) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return 0;
+    }
+
+    const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
+    if (!launch_hint.empty()) {
+        if (const std::uint32_t uid = find_app_uid_by_launch_hint(st, launch_hint)) {
+            return uid;
+        }
+    }
+
+    for (const auto &desc : pkg.file_descriptions) {
+        if (desc.target.empty()) {
+            continue;
+        }
+        if (!ends_with_ucs2_ci(desc.target, u".app") &&
+            !ends_with_ucs2_ci(desc.target, u".aif") &&
+            !ends_with_ucs2_ci(desc.target, u".exe")) {
+            continue;
+        }
+        std::u16string hint = desc.target;
+        if (!hint.empty() && hint[0] == u'!') {
+            hint[0] = u'e';
+        }
+        const std::uint32_t uid = find_app_uid_by_launch_hint(st, hint);
+        if (uid == 0) {
+            continue;
+        }
+        auto *reg = alserv->get_registration(uid);
+        if (!reg) {
+            continue;
+        }
+        if (!reg->caps.is_hidden && !is_reg_entry_probably_system_app(*reg)) {
+            return uid;
+        }
+    }
+
+    if (const std::uint32_t uid = find_visible_app_uid_by_package_launch_basenames(st, pkg)) {
+        return uid;
+    }
+
+    return find_visible_programs_launcher_for_hidden_package(st, pkg);
+}
+
 bool package_confirms_app_uid_binding(::eka2l1::libretro::core_state &st,
                                       const ::eka2l1::package::object &pkg,
                                       std::uint32_t app_uid) {
@@ -2119,14 +2216,22 @@ bool package_confirms_app_uid_binding(::eka2l1::libretro::core_state &st,
         return false;
     }
 
-    // EKA2 installs register the same UID in package manager and AppList.
+    // EKA2 new SIS default: package UID == launch UID.
     if (!is_active_device_eka1(st) && pkg.uid == app_uid) {
+        return app_registry_has_launch_path(*reg);
+    }
+
+    if (!is_active_device_eka1(st) && !is_multi_exe_split_launch_package(st, pkg)) {
+        return false;
+    }
+
+    if (resolve_split_launch_app_uid_for_package(st, pkg) == app_uid) {
         return true;
     }
 
     const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
     if (launch_hint.empty()) {
-        return true;
+        return false;
     }
 
     const std::u16string app_path = resolve_app_path_for_display(st,
@@ -2184,6 +2289,139 @@ std::vector<package_key> collect_old_sis_bind_package_candidates(
     return candidates;
 }
 
+std::uint32_t find_visible_app_uid_by_package_launch_basenames(
+        ::eka2l1::libretro::core_state &st,
+        const ::eka2l1::package::object &pkg) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return 0;
+    }
+
+    std::set<std::u16string> basenames;
+    for (const auto &desc : pkg.file_descriptions) {
+        if (desc.target.empty()) {
+            continue;
+        }
+        if (!ends_with_ucs2_ci(desc.target, u".app") &&
+            !ends_with_ucs2_ci(desc.target, u".aif") &&
+            !ends_with_ucs2_ci(desc.target, u".exe")) {
+            continue;
+        }
+        const std::u16string base =
+            ::eka2l1::common::lowercase_ucs2_string(::eka2l1::filename(desc.target, true));
+        if (!base.empty()) {
+            basenames.insert(base);
+        }
+    }
+    if (basenames.empty()) {
+        return 0;
+    }
+
+    const bool short_paths = active_device_uses_short_native_app_paths(st);
+    for (auto &reg : alserv->get_registerations()) {
+        if (!app_registry_has_launch_path(reg)) {
+            continue;
+        }
+        std::u16string app_path = reg.mandatory_info.app_path.to_std_string(nullptr);
+        if (short_paths) {
+            app_path = resolve_app_path_for_display(st, app_path);
+        }
+        const std::u16string base =
+            ::eka2l1::common::lowercase_ucs2_string(::eka2l1::filename(app_path, true));
+        if (base.empty() || basenames.find(base) == basenames.end()) {
+            continue;
+        }
+        if (!reg.caps.is_hidden && !is_reg_entry_probably_system_app(reg)) {
+            return reg.mandatory_info.uid;
+        }
+    }
+
+    return 0;
+}
+
+std::uint32_t find_visible_programs_launcher_for_hidden_package(
+        ::eka2l1::libretro::core_state &st,
+        const ::eka2l1::package::object &pkg) {
+    auto *alserv = resolve_applist(st);
+    if (!alserv) {
+        return 0;
+    }
+
+    auto *pkg_reg = alserv->get_registration(pkg.uid);
+    if (!pkg_reg || !pkg_reg->caps.is_hidden) {
+        return 0;
+    }
+
+    bool package_touches_programs = false;
+    for (const auto &desc : pkg.file_descriptions) {
+        if (desc.target.empty()) {
+            continue;
+        }
+        const std::u16string lower =
+            ::eka2l1::common::lowercase_ucs2_string(desc.target);
+        if (lower.find(u"\\system\\programs\\") == std::u16string::npos) {
+            continue;
+        }
+        if (ends_with_ucs2_ci(desc.target, u".exe") ||
+            ends_with_ucs2_ci(desc.target, u".app")) {
+            package_touches_programs = true;
+            break;
+        }
+    }
+    if (!package_touches_programs) {
+        return 0;
+    }
+
+    char uid_token_lower[16];
+    char uid_token_upper[16];
+    std::snprintf(uid_token_lower, sizeof(uid_token_lower), "%08x", pkg.uid);
+    std::snprintf(uid_token_upper, sizeof(uid_token_upper), "%08X", pkg.uid);
+
+    const std::string pkg_name = ::eka2l1::common::lowercase_string(
+        ::eka2l1::common::ucs2_to_utf8(pkg.package_name));
+    const bool probably_ngage = pkg_name.find("n-gage") != std::string::npos;
+
+    if (probably_ngage) {
+        for (auto &reg : alserv->get_registerations()) {
+            if (!app_registry_has_launch_path(reg)) {
+                continue;
+            }
+            std::u16string app_path = resolve_app_path_for_display(st,
+                reg.mandatory_info.app_path.to_std_string(nullptr));
+            const std::string base = ::eka2l1::common::lowercase_string(
+                ::eka2l1::common::ucs2_to_utf8(::eka2l1::filename(app_path, true)));
+            if (base == "playserver.exe") {
+                return reg.mandatory_info.uid;
+            }
+        }
+    }
+
+    for (auto &reg : alserv->get_registerations()) {
+        if (!app_registry_has_launch_path(reg)) {
+            continue;
+        }
+        std::u16string app_path = resolve_app_path_for_display(st,
+            reg.mandatory_info.app_path.to_std_string(nullptr));
+        const std::u16string lower =
+            ::eka2l1::common::lowercase_ucs2_string(app_path);
+        if (lower.find(u"\\system\\programs\\") == std::u16string::npos) {
+            continue;
+        }
+
+        const std::string base =
+            ::eka2l1::common::lowercase_string(
+                ::eka2l1::common::ucs2_to_utf8(::eka2l1::filename(app_path, true)));
+        if (base.find(uid_token_lower) != std::string::npos ||
+            base.find(::eka2l1::common::lowercase_string(uid_token_upper)) != std::string::npos) {
+            continue;
+        }
+
+        return reg.mandatory_info.uid;
+    }
+
+    return 0;
+}
+
 std::uint32_t find_app_uid_for_package(::eka2l1::libretro::core_state &st,
                                        const ::eka2l1::package::object &pkg) {
     auto *alserv = resolve_applist(st);
@@ -2207,14 +2445,11 @@ std::uint32_t find_app_uid_for_package(::eka2l1::libretro::core_state &st,
             }
         }
 
-        const std::u16string launch_hint = extract_launch_hint_from_package(pkg);
-        if (!launch_hint.empty()) {
-            if (const std::uint32_t uid = find_app_uid_by_launch_hint(st, launch_hint)) {
-                return uid;
-            }
+        if (!is_multi_exe_split_launch_package(st, pkg)) {
+            return 0;
         }
 
-        return 0;
+        return resolve_split_launch_app_uid_for_package(st, pkg);
     }
 
     for (auto &reg : alserv->get_registerations()) {
@@ -2351,9 +2586,13 @@ std::vector<bound_user_game_group> collect_bound_user_game_groups(
         }
 
         // Launch-hint cross-check is required on EKA1 where package UID != app UID.
-        // On EKA2 (incl. Belle) pkg.uid == app_uid is authoritative; confirmation
-        // only applies when those UIDs differ (patches / edge cases).
+        // On EKA2 (incl. Belle) pkg.uid == app_uid is authoritative except for
+        // multi-exe split-launch packages (N-Gage 2.0).
         if (eka1 && !package_confirms_app_uid_binding(st, pkg, app_uid)) {
+            continue;
+        }
+        if (!eka1 && pkg.uid != app_uid &&
+            !is_multi_exe_split_launch_package(st, pkg)) {
             continue;
         }
         if (!eka1 && pkg.uid != app_uid &&
@@ -2390,7 +2629,7 @@ void fill_install_packages_for_uid(::eka2l1::manager::packages *pkgs, std::uint3
 
 bool bind_new_sis_install_result(::eka2l1::libretro::core_state &st, std::uint32_t app_uid,
                                  std::uint32_t package_uid, install_game_result_cache &cache,
-                                 std::size_t &out_device_index) {
+                                 std::size_t &out_device_index, std::uint32_t &out_app_uid) {
     auto *symsys = st.symsys.get();
     if (!symsys || !st.config || app_uid == 0 || package_uid == 0) {
         return false;
@@ -2414,10 +2653,16 @@ bool bind_new_sis_install_result(::eka2l1::libretro::core_state &st, std::uint32
             continue;
         }
 
-        if (!pkgs->package(static_cast<::eka2l1::manager::uid>(package_uid), 0)) {
+        auto *pkg = pkgs->package(static_cast<::eka2l1::manager::uid>(package_uid), 0);
+        if (!pkg) {
             continue;
         }
-        if (!fill_app_entry_for_uid(st, app_uid, cache)) {
+
+        std::uint32_t resolved_app_uid = find_app_uid_for_package(st, *pkg);
+        if (resolved_app_uid == 0) {
+            continue;
+        }
+        if (!fill_app_entry_for_uid(st, resolved_app_uid, cache)) {
             continue;
         }
         if (is_text_empty(cache.app_path)) {
@@ -2432,6 +2677,7 @@ bool bind_new_sis_install_result(::eka2l1::libretro::core_state &st, std::uint32
         cache.result.app.is_user_installed = true;
         fill_compatible_device_into_install_cache(st, i, cache);
         out_device_index = i;
+        out_app_uid = resolved_app_uid;
         restore_saved_device_index(symsys, saved_device, device_count);
         return true;
     }
@@ -3812,6 +4058,8 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
             }
 
             pkgs = st.symsys ? st.symsys->get_packages() : nullptr;
+            refresh_applist_registries(st);
+            pkgs = st.symsys ? st.symsys->get_packages() : nullptr;
             const std::vector<package_key> old_sis_bind_candidates = is_new_sis
                 ? std::vector<package_key>{}
                 : collect_old_sis_bind_package_candidates(pkgs, new_packages, package_uid,
@@ -3829,7 +4077,7 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
             std::uint32_t bound_app_uid = app_uid;
             const bool bound = is_new_sis
                 ? bind_new_sis_install_result(st, app_uid, package_uid, g_install_game_cache,
-                    compatible_device)
+                    compatible_device, bound_app_uid)
                 : bind_old_sis_install_result(st, launch_hint, old_sis_bind_candidates,
                     g_install_game_cache, compatible_device, bound_app_uid);
 
