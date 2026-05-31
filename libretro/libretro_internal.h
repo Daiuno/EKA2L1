@@ -10,9 +10,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <string>
+
+#include <fmt/format.h>
 
 namespace eka2l1 {
 class system;
@@ -155,9 +158,16 @@ void engine_reset_stale_session_for_reload(core_state &st);
 // Logging helper (cheap, ASCII-only). Engine LOG_* uses spdlog; this macro is
 // for the libretro glue layer (bootstrap, GL, extension API) before/without
 // engine_stage_one. Disabled entirely when CMAKE sets DISABLE_LOGGING.
+//
+// EKA2L1_LR_LOG      — printf-style only (%s, %d, %u, %p, …). Arguments must
+//                      be POD / C strings; never pass std::string or use {}.
+// EKA2L1_LR_LOG_FMT  — fmt-style ({}). Formats into a temporary std::string,
+//                      then forwards one "%s" to EKA2L1_LR_LOG (safe for
+//                      std::string, pointers, custom fmt types).
 #if defined(DISABLE_LOGGING)
-#define EKA2L1_LR_LOG(level, ...) do {} while (0)
-#define EKA2L1_LR_TRACE(...)      do {} while (0)
+#define EKA2L1_LR_LOG(level, ...)     do {} while (0)
+#define EKA2L1_LR_LOG_FMT(level, ...)  do {} while (0)
+#define EKA2L1_LR_TRACE(...)           do {} while (0)
 #else
 #define EKA2L1_LR_LOG(level, ...)                                \
     do {                                                         \
@@ -168,11 +178,15 @@ void engine_reset_stale_session_for_reload(core_state &st);
         }                                                        \
     } while (0)
 
+#define EKA2L1_LR_LOG_FMT(level, ...)                            \
+    EKA2L1_LR_LOG((level), "%s\n",                               \
+        fmt::format(__VA_ARGS__).c_str())
+
 // Step-by-step tracing is intentionally opt-in; enabling it in normal runs
 // floods the iOS log because retro_run is called once per frame.
 #if defined(EKA2L1_LR_ENABLE_TRACE)
 #define EKA2L1_LR_TRACE(...)                                     \
-    EKA2L1_LR_LOG(RETRO_LOG_INFO, "[eka2l1-lr][trace] " __VA_ARGS__)
+    EKA2L1_LR_LOG_FMT(RETRO_LOG_INFO, "[eka2l1-lr][trace] " __VA_ARGS__)
 #else
 #define EKA2L1_LR_TRACE(...) do {} while (0)
 #endif

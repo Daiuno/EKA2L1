@@ -86,6 +86,18 @@ namespace eka2l1::drivers {
 #if defined(EKA2L1_LIBRETRO)
         if (stream_ && dsp_uses_libretro_push_feed(format_, freq)) {
             eka2l1::libretro::enable_push_feed(stream_.get());
+            eka2l1::libretro::set_push_feed_more_buffer_hook(
+                stream_.get(), [this]() {
+                    if (more_requested) {
+                        return;
+                    }
+                    const std::lock_guard<std::mutex> guard(callback_lock_);
+                    if (more_buffer_callback_) {
+                        more_buffer_callback_(more_buffer_userdata_);
+                        ++diag_more_buffer_calls_;
+                    }
+                    more_requested = true;
+                });
         }
 #endif
 
@@ -193,20 +205,30 @@ namespace eka2l1::drivers {
         if (format_ != PCM16_FOUR_CC_CODE) {
             queue_data_decode(data, data_size);
         } else {
-            buffer_.push(data, (data_size + 1) / 2);
-
 #if defined(EKA2L1_LIBRETRO)
-            if (stream_ && dsp_uses_libretro_push_feed(format_, freq_) &&
-                !all_zero && channels_ > 0) {
-                const std::size_t sample_count = (data_size + 1) / 2;
-                const std::size_t frames = sample_count / channels_;
-                if (frames > 0) {
-                    eka2l1::libretro::push_output_stream_pcm(
-                        stream_.get(),
-                        reinterpret_cast<const std::int16_t *>(data),
-                        frames);
+            const bool push_feed_pcm =
+                stream_ && dsp_uses_libretro_push_feed(format_, freq_);
+            if (push_feed_pcm) {
+                // Push-feed: PCM goes only to libretro carry via write().
+                // Do not queue into buffer_ — OS-thread drain used to pop
+                // buffer_ via data_callback and over-request more_buffer,
+                // flooding carry and shedding frames (accelerated BGM).
+                if (!all_zero && channels_ > 0) {
+                    const std::size_t sample_count = (data_size + 1) / 2;
+                    const std::size_t frames = sample_count / channels_;
+                    if (frames > 0) {
+                        eka2l1::libretro::push_output_stream_pcm(
+                            stream_.get(),
+                            reinterpret_cast<const std::int16_t *>(data),
+                            frames);
+                        samples_copied_ += frames * channels_;
+                    }
                 }
+            } else {
+                buffer_.push(data, (data_size + 1) / 2);
             }
+#else
+            buffer_.push(data, (data_size + 1) / 2);
 #endif
         }
 

@@ -32,7 +32,6 @@ void prepare_scripting_ffi() {
     }
 
     if (libpath.empty()) {
-        LOG_WARN(SCRIPTING, "[eka2l1-lr] Lua FFI: unable to resolve core dylib path");
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
             "[eka2l1-lr] Lua FFI: unable to resolve core dylib path\n");
         return;
@@ -43,12 +42,11 @@ void prepare_scripting_ffi() {
         handle = dlopen(libpath.c_str(), RTLD_NOW | RTLD_GLOBAL | RTLD_NOLOAD);
     }
     if (!handle) {
-        LOG_WARN(SCRIPTING, "[eka2l1-lr] Lua FFI: dlopen(RTLD_GLOBAL) failed: {}",
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR, "[eka2l1-lr] Lua FFI: dlopen(RTLD_GLOBAL) failed: %s\n",
             dlerror() ? dlerror() : "unknown");
     }
 
     setenv("EKA2L1_FFI_LIBRARY", libpath.c_str(), 1);
-    LOG_WARN(SCRIPTING, "[eka2l1-lr] Lua FFI host library: {}", libpath);
     EKA2L1_LR_LOG(RETRO_LOG_WARN,
         "[eka2l1-lr] Lua FFI host library: %s\n", libpath.c_str());
 }

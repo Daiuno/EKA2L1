@@ -16,13 +16,12 @@
 #include <drivers/audio/libretro_stream_tag.h>
 #include <drivers/audio/libretro_stream_notify.h>
 
-#include <common/log.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -117,6 +116,7 @@ public:
         playing_.store(false, std::memory_order_release);
         pausing_.store(false, std::memory_order_release);
         cb_ = nullptr;
+        os_more_buffer_hook_ = nullptr;
 
         int spins = 0;
         while (in_pull_.load(std::memory_order_acquire) > 0 && ++spins < 10000) {
@@ -209,6 +209,10 @@ public:
 
     const char *source_tag() const { return source_tag_; }
 
+    std::uint64_t push_shed_frames_total() const {
+        return diag_push_shed_frames_;
+    }
+
     bool mmf_needs_jit_os_pull() const {
         if (push_feed_.load(std::memory_order_acquire)) {
             return false;
@@ -293,7 +297,20 @@ public:
     void shed_carry_latency_unlocked() {
         const std::size_t target = target_carry_frames();
         if (carry_frames_ > target) {
-            drop_unlocked(carry_frames_ - target);
+            const std::size_t drop = carry_frames_ - target;
+            if (push_feed_.load(std::memory_order_acquire) && drop > 0) {
+                ++diag_push_shed_calls_;
+                diag_push_shed_frames_ += drop;
+                if ((diag_push_shed_calls_ <= 5U) ||
+                    (diag_push_shed_calls_ % 50U) == 0U) {
+                    EKA2L1_LR_LOG_FMT(RETRO_LOG_INFO,
+                        "[eka2l1-lr-audio] push-feed shed src={} {}Hz drop={} carry={} target={} "
+                        "total_shed_frames={}",
+                        source_tag_, sample_rate, drop, carry_frames_, target,
+                        diag_push_shed_frames_);
+                }
+            }
+            drop_unlocked(drop);
         }
     }
 
@@ -314,7 +331,43 @@ public:
         return peak;
     }
 
-    // MMF ring-buffer drain + more_buffer — OS thread only (see drain_mmf_on_os_thread).
+    // MMF ring-buffer drain + more_buffer — OS thread only (see service_push_feed_on_os_thread).
+    void service_push_feed_on_os_thread() {
+        if (!alive_.load(std::memory_order_acquire) ||
+            !playing_.load(std::memory_order_acquire) ||
+            !push_feed_.load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const std::size_t target = target_carry_frames();
+        std::size_t       carry  = 0;
+        {
+            const std::lock_guard<std::mutex> guard(carry_mutex_);
+            carry = carry_frames_;
+        }
+
+        if (carry >= target / 2U) {
+            return;
+        }
+
+        if (os_more_buffer_hook_) {
+            os_more_buffer_hook_();
+            ++diag_push_more_buffer_calls_;
+            if ((diag_push_more_buffer_calls_ <= 5U) ||
+                (diag_push_more_buffer_calls_ % 200U) == 0U) {
+                EKA2L1_LR_LOG_FMT(RETRO_LOG_INFO,
+                    "[eka2l1-lr-audio] push-feed more_buffer src={} {}Hz carry={} target={} calls={}",
+                    source_tag_, sample_rate, carry, target,
+                    diag_push_more_buffer_calls_);
+            }
+        }
+    }
+
+    void set_os_more_buffer_hook(std::function<void()> hook) {
+        os_more_buffer_hook_ = std::move(hook);
+    }
+
+    // Legacy: blind data_callback drain — do not use for push-feed (see service_push_feed_on_os_thread).
     void drain_mmf_on_os_thread() {
         if (!alive_.load(std::memory_order_acquire) ||
             !playing_.load(std::memory_order_acquire) ||
@@ -610,6 +663,10 @@ private:
     std::atomic<int>                in_pull_{0};
     std::atomic<std::uint64_t>      frames_consumed_{0};
     std::atomic<float>              volume_{1.0f};
+    std::function<void()>           os_more_buffer_hook_;
+    std::uint64_t                   diag_push_more_buffer_calls_ = 0;
+    std::uint64_t                   diag_push_shed_calls_        = 0;
+    std::uint64_t                   diag_push_shed_frames_       = 0;
 };
 
 class null_input_stream final : public eka2l1::drivers::audio_input_stream {
@@ -779,6 +836,15 @@ void push_output_stream_pcm(eka2l1::drivers::audio_output_stream *stream,
         frame_count);
 }
 
+void set_push_feed_more_buffer_hook(eka2l1::drivers::audio_output_stream *stream,
+                                    std::function<void()> hook) {
+    if (!stream) {
+        return;
+    }
+    static_cast<libretro_output_stream *>(stream)->set_os_more_buffer_hook(
+        std::move(hook));
+}
+
 void service_push_feed_drains() {
     if (os_shutdown_requested()) {
         return;
@@ -795,7 +861,7 @@ void service_push_feed_drains() {
             continue;
         }
         if (s->push_feed_enabled()) {
-            s->drain_mmf_on_os_thread();
+            s->service_push_feed_on_os_thread();
         } else if (jit) {
             s->jit_os_pull_assist();
         }
@@ -816,7 +882,7 @@ libretro_audio_driver::libretro_audio_driver(std::uint32_t initial_master_volume
     g_eng.pending.reserve(kPendingCapFrames * kChannels);
     audio_running_.store(true, std::memory_order_release);
     audio_thread_ = std::thread(&libretro_audio_driver::audio_thread_main, this);
-    LOG_WARN(DRIVER_AUD, "[eka2l1-lr-audio] dedicated audio thread started");
+    EKA2L1_LR_LOG(RETRO_LOG_WARN, "[eka2l1-lr-audio] dedicated audio thread started");
 }
 
 libretro_audio_driver::~libretro_audio_driver() {
@@ -837,7 +903,7 @@ void libretro_audio_driver::force_detach_for_shutdown() {
         && !audio_thread_detached_.load(std::memory_order_acquire)) {
         audio_thread_.detach();
         audio_thread_detached_.store(true, std::memory_order_release);
-        LOG_WARN(DRIVER_AUD, "[eka2l1-lr-audio] audio thread force-detached");
+        EKA2L1_LR_LOG(RETRO_LOG_WARN, "[eka2l1-lr-audio] audio thread force-detached");
     }
 }
 
@@ -872,7 +938,7 @@ libretro_audio_driver::new_output_stream(std::uint32_t sample_rate,
     {
         std::lock_guard<std::mutex> guard(g_eng.lock);
         g_eng.streams.push_back(stream.get());
-        LOG_WARN(DRIVER_AUD,
+        EKA2L1_LR_LOG_FMT(RETRO_LOG_INFO,
             "[eka2l1-lr-audio] new output stream {} Hz {} ch ptr={} src={} (total {})",
             sample_rate, static_cast<unsigned>(channels ? channels : 1),
             static_cast<const void *>(stream.get()), source,
@@ -958,13 +1024,14 @@ void libretro_audio_driver::run_audio_chunk(const std::size_t frames) {
                 ++playing;
             }
             stream_info += fmt::format(
-                " [{}Hz {}ch ptr={} src={} carry={} peak={} play={} push={}]",
+                " [{}Hz {}ch ptr={} src={} carry={} peak={} play={} push={} shed={}]",
                 s->get_sample_rate(), static_cast<unsigned>(s->get_channels()),
                 static_cast<const void *>(s), s->source_tag(),
                 s->carry_frame_count(), s->carry_peak_abs(), on ? 1 : 0,
-                s->push_feed_enabled() ? 1 : 0);
+                s->push_feed_enabled() ? 1 : 0,
+                s->push_feed_enabled() ? s->push_shed_frames_total() : 0U);
         }
-        LOG_WARN(DRIVER_AUD,
+        EKA2L1_LR_LOG_FMT(RETRO_LOG_INFO,
             "[eka2l1-lr-audio] chunk={} active={} total_streams={}{}",
             frames, playing, g_eng.streams.size(), stream_info);
     }
