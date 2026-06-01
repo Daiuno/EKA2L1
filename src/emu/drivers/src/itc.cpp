@@ -22,10 +22,12 @@
 #include <drivers/graphics/graphics.h>
 #include <drivers/itc.h>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <list>
 #include <memory>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -446,12 +448,34 @@ namespace eka2l1::drivers {
     }
 #endif
 
+#if defined(EKA2L1_LIBRETRO)
+    constexpr std::size_t kLibretroMaxBitmapCopyBytes = 64U * 1024U * 1024U;
+#endif
+
     static std::uint64_t make_data_copy(const void *source, const std::size_t size) {
-        if (!source) {
+        if (!source || size == 0) {
             return 0;
         }
 
+#if defined(EKA2L1_LIBRETRO)
+        if (size > kLibretroMaxBitmapCopyBytes) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] make_data_copy: refusing {} bytes (cap={})",
+                size, kLibretroMaxBitmapCopyBytes);
+            return 0;
+        }
+
+        auto *copy = new (std::nothrow) std::uint8_t[size];
+        if (!copy) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] make_data_copy: allocation failed for {} bytes",
+                size);
+            return 0;
+        }
+#else
         std::uint8_t *copy = new std::uint8_t[size];
+#endif
+
         std::copy(reinterpret_cast<const std::uint8_t *>(source), reinterpret_cast<const std::uint8_t *>(source) + size, copy);
 
         return reinterpret_cast<std::uint64_t>(copy);
@@ -767,7 +791,11 @@ namespace eka2l1::drivers {
 #if defined(EKA2L1_LIBRETRO)
         // Always heap-copy on libretro: async lists may be pumped after the OS thread
         // returns from a timed-out sync and its transient buffers are gone.
-        cmd->data_[1] = make_data_copy(data, size);
+        if (h == 0 || !data) {
+            cmd->data_[1] = 0;
+        } else {
+            cmd->data_[1] = make_data_copy(data, size);
+        }
 #else
         cmd->data_[1] = (need_copy ? make_data_copy(data, size) : reinterpret_cast<std::uint64_t>(data));
 #endif
@@ -1271,4 +1299,24 @@ namespace eka2l1::drivers {
             break;
         }
     }
+
+#if defined(EKA2L1_LIBRETRO)
+    void libretro_free_command_list_pixel_copies(command_list &list) {
+        if (!list.base_ || list.size_ == 0) {
+            return;
+        }
+
+        for (std::size_t i = 0; i < list.size_; ++i) {
+            command &cmd = list.base_[i];
+
+            if (cmd.opcode_ != graphics_driver_update_bitmap && cmd.opcode_ != graphics_driver_update_texture) {
+                continue;
+            }
+
+            auto *payload = reinterpret_cast<std::uint8_t *>(cmd.data_[1]);
+            delete[] payload;
+            cmd.data_[1] = 0;
+        }
+    }
+#endif
 }

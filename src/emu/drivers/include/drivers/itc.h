@@ -741,4 +741,8 @@ namespace eka2l1::drivers {
     };
 
     void advance_draw_pos_around_origin(eka2l1::rect &origin_normal_rect, const int rotation);
+
+#if defined(EKA2L1_LIBRETRO)
+    void libretro_free_command_list_pixel_copies(command_list &list);
+#endif
 }

@@ -170,6 +170,26 @@ namespace eka2l1 {
             : abort_(false) {
         }
 
+        std::size_t pending_count() {
+            std::lock_guard<std::mutex> ulock(queue_mut_);
+            return queue_.size();
+        }
+
+        template<typename Pred>
+        std::optional<T> pop_front_if(Pred pred) {
+            std::unique_lock<std::mutex> ulock(queue_mut_);
+
+            if (abort_ || queue_.empty() || !pred(queue_.front())) {
+                return std::nullopt;
+            }
+
+            T item = std::move(queue_.front());
+            queue_.pop();
+            ulock.unlock();
+            queue_cond_.notify_one();
+            return item;
+        }
+
         void push(const T &item) {
             {
                 std::unique_lock<std::mutex> ulock(queue_mut_);

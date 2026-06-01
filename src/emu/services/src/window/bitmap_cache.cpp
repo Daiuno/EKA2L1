@@ -309,9 +309,12 @@ namespace eka2l1::epoc {
             }
 
             driver_textures[idx] = drivers::create_bitmap(driver, bmp->header_.size_pixels, suit_bpp);
+        } else if (should_upload && !driver_textures[idx]) {
+            // Retry after a libretro sync timeout may have left handle 0.
+            driver_textures[idx] = drivers::create_bitmap(driver, bmp->header_.size_pixels, suit_bpp);
         }
 
-        if (should_upload) {
+        if (should_upload && driver_textures[idx]) {
             char *data_pointer = reinterpret_cast<char *>(bmp->data_pointer(fbss_));
             std::uint32_t raw_size = 0;
             std::size_t pixels_per_line = 0;

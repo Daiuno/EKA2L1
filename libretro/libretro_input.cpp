@@ -291,6 +291,13 @@ void poll_input() {
     input_poll_cb();
 
     auto &st = state();
+
+    // OS-thread sync create_bitmap waits on the main thread to pump; drain
+    // here so navigation during poll_input does not hit the 34ms timeout storm.
+    if (st.gl_ready && st.graphics_driver) {
+        pump_all_pending_graphics(st);
+    }
+
     if (!st.stage_two_done || !st.symsys) {
         return;
     }
@@ -307,6 +314,10 @@ void poll_input() {
     dispatch_edge(r2_binding, winserv);
 
     poll_pointer_input(st, winserv);
+
+    if (st.gl_ready && st.graphics_driver) {
+        pump_all_pending_graphics(st);
+    }
 }
 
 } // namespace eka2l1::libretro

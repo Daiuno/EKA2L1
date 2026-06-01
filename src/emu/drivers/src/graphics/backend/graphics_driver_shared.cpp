@@ -246,6 +246,11 @@ namespace eka2l1::drivers {
             return;
         }
 
+        if (!bmp->tex) {
+            LOG_WARN(DRIVER_GRAPHICS, "update_bitmap: bitmap 0x{:x} has no texture", h);
+            return;
+        }
+
         texture_format internal_format = texture_format::none;
         texture_format data_format = texture_format::none;
         texture_data_type data_type = texture_data_type::ubyte;
@@ -366,6 +371,14 @@ namespace eka2l1::drivers {
 
         drivers::texture *obj = reinterpret_cast<drivers::texture*>(get_graphics_object(handle));
         if (!obj) {
+            if (data) {
+                delete[] data;
+            }
+            return;
+        }
+
+        if (!data) {
+            LOG_WARN(DRIVER_GRAPHICS, "update_texture: null data pointer for handle 0x{:x}", handle);
             return;
         }
 
@@ -438,9 +451,19 @@ namespace eka2l1::drivers {
             return;
         }
 
+        if (!bmp->tex) {
+            LOG_WARN(DRIVER_GRAPHICS, "bind_bitmap: bitmap 0x{:x} has no texture", h);
+            return;
+        }
+
         if (!bmp->fb) {
             // Make new one
             bmp->init_fb(this);
+        }
+
+        if (!bmp->fb) {
+            LOG_WARN(DRIVER_GRAPHICS, "bind_bitmap: failed to create framebuffer for 0x{:x}", h);
+            return;
         }
 
         drivers::handle rh = cmd.data_[1];
@@ -523,9 +546,19 @@ namespace eka2l1::drivers {
             return;
         }
 
+        if (!bmp->tex) {
+            finish(cmd.status_, 0);
+            return;
+        }
+
         if (!bmp->fb) {
             // Make new one
             bmp->init_fb(this);
+        }
+
+        if (!bmp->fb) {
+            finish(cmd.status_, 0);
+            return;
         }
 
         bmp->fb->bind(this, drivers::framebuffer_bind_read_draw);
@@ -971,6 +1004,10 @@ namespace eka2l1::drivers {
             target = reinterpret_cast<drivers::texture *>(get_graphics_object(num));
         }
 
+        if (!target) {
+            return;
+        }
+
         target->set_channel_swizzle({ r, g, b, a });
     }
 
@@ -982,7 +1019,7 @@ namespace eka2l1::drivers {
             // Bind bitmap as texture
             bitmap *b = get_bitmap(num);
 
-            if (!b) {
+            if (!b || !b->tex) {
                 return;
             }
 

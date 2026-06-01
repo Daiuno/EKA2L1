@@ -575,6 +575,11 @@ namespace eka2l1::drivers {
             draw_texture = bmp->tex.get();
         }
 
+        if (!draw_texture) {
+            LOG_WARN(DRIVER_GRAPHICS, "draw_bitmap: no texture for handle 0x{:x}", to_draw);
+            return;
+        }
+
         drivers::handle mask_to_use = static_cast<drivers::handle>(cmd.data_[1]);
 
         bitmap *mask_bmp = nullptr;
@@ -593,6 +598,11 @@ namespace eka2l1::drivers {
             } else {
                 mask_draw_texture = mask_bmp->tex.get();
             }
+        }
+
+        if (mask_to_use && !mask_draw_texture) {
+            LOG_WARN(DRIVER_GRAPHICS, "draw_bitmap: no mask texture for handle 0x{:x}", mask_to_use);
+            return;
         }
 
         eka2l1::rect dest_rect;
@@ -1843,6 +1853,20 @@ namespace eka2l1::drivers {
     void ogl_graphics_driver::libretro_gl_set_immediate_submit(const bool enable) {
         g_libretro_immediate_gl_submit = enable;
     }
+
+    static bool command_list_has_sync_waiter(const command_list &list) {
+        if (!list.base_ || list.size_ == 0) {
+            return false;
+        }
+
+        for (std::size_t i = 0; i < list.size_; ++i) {
+            if (list.base_[i].status_ != nullptr) {
+                return true;
+            }
+        }
+
+        return false;
+    }
 #endif
 
     void ogl_graphics_driver::submit_command_list(command_list &list) {
@@ -1855,9 +1879,17 @@ namespace eka2l1::drivers {
         }
 
 #if defined(EKA2L1_LIBRETRO)
-        // Main-thread upload/composite must not sit behind OS-thread redraw lists.
-        if (g_libretro_immediate_gl_submit) {
+        // Sync ITC commands (status_ != nullptr) must always queue for the main
+        // thread even while immediate_submit is enabled during retro_run/poll_input.
+        // Otherwise the OS thread inline-dispatches GL without skip guards or a
+        // current context, which races with main-thread pump and causes UAF/null deref.
+        const bool sync_waiter = command_list_has_sync_waiter(list);
+        if (g_libretro_immediate_gl_submit && !sync_waiter) {
             for (std::size_t i = 0; i < list.size_; i++) {
+                if (libretro_sync_command_should_skip(list.base_[i])) {
+                    continue;
+                }
+
                 dispatch(list.base_[i]);
             }
 
