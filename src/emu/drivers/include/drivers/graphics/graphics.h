@@ -155,7 +155,8 @@ namespace eka2l1::drivers {
         }
 
         virtual void update_bitmap(drivers::handle h, const std::size_t size, const eka2l1::vec2 &offset,
-            const eka2l1::vec2 &dim, const void *data, const std::size_t pixels_per_line = 0)
+            const eka2l1::vec2 &dim, const void *data, const std::size_t pixels_per_line = 0,
+            const bool symbian_bgrx_pixels = false)
             = 0;
 
         virtual void set_viewport(const eka2l1::rect &viewport) = 0;

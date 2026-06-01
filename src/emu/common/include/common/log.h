@@ -95,7 +95,7 @@ namespace eka2l1 {
     }
 }
 
-#define DISABLE_LOGGING 1;
+// #define DISABLE_LOGGING 1;
 #ifdef DISABLE_LOGGING
 #define LOG_TRACE(class, fmt, ...)
 #define LOG_DEBUG(class, fmt, ...)

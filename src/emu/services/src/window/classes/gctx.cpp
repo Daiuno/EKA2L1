@@ -122,7 +122,7 @@ namespace eka2l1::epoc {
 
         epoc::gdi_store_command submit_cmd;
         
-        if (fill_surrounding) {
+        if (fill_surrounding && text_opaque_) {
             // The effective box colour depends on the drawing mode. As the document says
             if (get_brush_color(color_brush)) {
                 epoc::gdi_store_command_draw_rect_data &text_box_clear_data = submit_cmd.get_data_struct<epoc::gdi_store_command_draw_rect_data>();
@@ -762,6 +762,7 @@ namespace eka2l1::epoc {
 
         clipping_rect.make_empty();
         clipping_region.make_empty();
+        text_opaque_ = true;
 
         do_submit_clipping();
     }
@@ -874,7 +875,10 @@ namespace eka2l1::epoc {
     }
 
     void graphic_context::set_opaque(service::ipc_context &context, ws_cmd &cmd) {
-        // TODO: Unstub!
+        if (cmd.data_ptr) {
+            text_opaque_ = (*reinterpret_cast<const std::uint8_t *>(cmd.data_ptr) != 0);
+        }
+
         context.complete(epoc::error_none);
     }
 
@@ -1108,7 +1112,8 @@ namespace eka2l1::epoc {
         , line_mode(pen_style::solid)
         , brush_color(0xFFFFFFFF)
         , pen_color(0)
-        , pen_size(1, 1) {
+        , pen_size(1, 1)
+        {
     }
     
     graphic_context::~graphic_context() {

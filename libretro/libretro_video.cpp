@@ -327,27 +327,14 @@ void render_frame() {
     refresh_hw_framebuffer_binding();
     sync_swapchain_size_from_geometry(st);
 
-    auto *ogl_drv = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(
-        st.graphics_driver.get());
-
-    // Immediate-submit lets the main thread service its OWN sync commands
-    // (create_bitmap for dsa_texture etc.) inline instead of round-tripping
-    // through the GL command queue.
-    if (ogl_drv) {
-        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
-    }
-
     // Symbian's animation_scheduler and dispatch UpdateScreen queue GL work
-    // during symsys->loop(); drain it here before compositing.
+    // during symsys->loop(); drain it here before compositing. retro_run
+    // already enabled immediate-submit for this frame.
     pump_all_pending_graphics(st);
 
     // Composite latest screen_texture onto the libretro HW framebuffer.
     refresh_hw_framebuffer_binding();
     composite_screen_to_hw_fbo();
-
-    if (ogl_drv) {
-        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
-    }
 
     // Reset GL bindings the frontend cares about. This used to be followed
     // by `glFinish()` "just in case" — that single call cost 5–10 ms per

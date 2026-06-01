@@ -438,12 +438,31 @@ RETRO_API void retro_run(void) {
         complete_deferred_game_boot(st);
     }
 
-    EKA2L1_LR_TRACE("retro_run #%llu: poll_input", static_cast<unsigned long long>(frame));
+    auto *ogl_drv = dynamic_cast<eka2l1::drivers::ogl_graphics_driver *>(
+        st.graphics_driver.get());
+    const bool gl_immediate = st.gl_ready && ogl_drv;
+
+    if (gl_immediate) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(true);
+    }
+
+    // Drain OS-thread GL work before input, then again after (navigation may
+    // queue sync create_bitmap on the OS thread during poll_input).
+    if (st.gl_ready && st.graphics_driver) {
+        pump_all_pending_graphics(st);
+    }
 
     poll_input();
 
-    EKA2L1_LR_TRACE("retro_run #%llu: render_frame", static_cast<unsigned long long>(frame));
+    if (st.gl_ready && st.graphics_driver) {
+        pump_all_pending_graphics(st);
+    }
+
     render_frame();
+
+    if (gl_immediate) {
+        eka2l1::drivers::ogl_graphics_driver::libretro_gl_set_immediate_submit(false);
+    }
 
     touch_run_heartbeat();
 

@@ -79,6 +79,9 @@ namespace eka2l1::epoc {
         eka2l1::rect clipping_rect;
         common::region clipping_region;
 
+        // RWsGraphicContext::SetOpaque — when false, box text skips background fill.
+        bool text_opaque_{true};
+
         void submit_queue_commands(kernel::thread *rq);
         void on_command_batch_done(service::ipc_context &ctx) override;
 

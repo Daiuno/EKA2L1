@@ -53,7 +53,7 @@ fi
 # macOS-x86_64 and Android. Our iOS path picks the libs up from
 # ${BUILD_DIR}/external/ffmpeg/lib so we generate them here first.
 # -----------------------------------------------------------------------------
-echo "[1/6] Building FFmpeg for iOS (cached if present)..."
+echo "[1/6] Building FFmpeg for iOS (cached if present; auto-rebuild when decoder set changes)..."
 bash libretro/build_ffmpeg_ios.sh "$(pwd)/$BUILD_DIR"
 
 # -----------------------------------------------------------------------------

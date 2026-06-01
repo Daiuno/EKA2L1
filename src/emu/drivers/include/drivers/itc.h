@@ -208,6 +208,19 @@ namespace eka2l1::drivers {
      */
     void read_framebuffer(graphics_driver *driver, drivers::handle h, const eka2l1::vec2 pos, const eka2l1::vec2 size, drivers::texture_format format, drivers::texture_data_type dt, void *data_ptr);
 
+#if defined(EKA2L1_LIBRETRO)
+    /**
+     * @brief Returns true when a queued sync GL command belongs to a timed-out slot.
+     */
+    bool libretro_sync_command_should_skip(const command &cmd);
+
+    /** Resolve sync output handle storage from the slot pool (never use cmd.data_[] directly). */
+    drivers::handle *libretro_sync_get_handle_out(command &cmd);
+
+    /** Resolve sync program metadata storage from the slot pool. */
+    std::uint8_t **libretro_sync_get_metadata_out(command &cmd);
+#endif
+
     static constexpr std::size_t MAX_THRESHOLD_TO_FLUSH = 12000;
     static constexpr std::size_t MAX_CAP_COMMAND_COUNT = 12800;
 
@@ -338,7 +351,7 @@ namespace eka2l1::drivers {
          */
         void update_bitmap(drivers::handle h, const char *data, const std::size_t size,
             const eka2l1::vec2 &offset, const eka2l1::vec2 &dim, const std::size_t pixels_per_line = 0,
-            const bool need_copy = true);
+            const bool need_copy = true, const bool symbian_bgrx_pixels = false);
 
         /**
          * @brief Update a texture data region.

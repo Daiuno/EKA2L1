@@ -226,5 +226,31 @@ namespace eka2l1 {
             queue_.clear();
             abort_ = false;
         }
+
+        /**
+         * Remove queued items matching pred without blocking.
+         * Pred receives the front item and returns true to discard it.
+         */
+        template<typename Pred>
+        void discard_if(Pred pred) {
+            std::unique_lock<std::mutex> ulock(queue_mut_);
+
+            const std::size_t pending = queue_.size();
+            std::queue<T> kept;
+
+            for (std::size_t i = 0; i < pending; ++i) {
+                T item = std::move(queue_.front());
+                queue_.pop();
+
+                if (pred(item)) {
+                    continue;
+                }
+
+                kept.push(std::move(item));
+            }
+
+            queue_ = std::move(kept);
+            queue_cond_.notify_all();
+        }
     };
 }

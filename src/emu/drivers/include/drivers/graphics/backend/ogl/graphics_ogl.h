@@ -240,6 +240,9 @@ namespace eka2l1::drivers {
 
         /** Read one RGBA pixel from a bitmap's GPU texture (post update_bitmap). */
         bool libretro_sample_bitmap_texture_pixel(drivers::handle bitmap_h, int x, int y, GLubyte rgba[4]);
+
+        /** Drop queued sync commands tied to a timed-out libretro sync slot. */
+        std::size_t discard_pending_commands_with_status(int *status_ptr);
 #endif
     };
 }

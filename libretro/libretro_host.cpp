@@ -10,7 +10,9 @@
 //
 // GL commands from the OS thread are queued (never immediate-submit). Sync ITC
 // calls (create_bitmap, etc.) block the OS thread until retro_run pumps the
-// queue on the main thread with a live GL context.
+// queue on the main thread with a live GL context. The main thread enables
+// immediate-submit for the whole retro_run frame so its own sync GL calls
+// never self-deadlock waiting on the queue.
 
 #include "libretro_host.h"
 #include "libretro_engine.h"
@@ -106,6 +108,10 @@ void os_thread_main(core_state *st) {
             if ((++g_os.loop_counter % 16U) == 0U) {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
+        } else if ((++g_os.loop_counter % 8U) == 0U) {
+            std::this_thread::sleep_for(std::chrono::microseconds(400));
+        } else {
+            ++g_os.loop_counter;
         }
     }
 

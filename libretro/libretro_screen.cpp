@@ -66,17 +66,17 @@ void ensure_screen_texture_inline(core_state &st, epoc::screen *scr) {
         return;
     }
 
-    auto *kern = st.symsys ? st.symsys->get_kernel_system() : nullptr;
-    if (!kern) {
+    if (!st.symsys || !st.graphics_driver) {
         return;
     }
 
-    kern->lock();
+    // Never hold kern->lock() across redraw(): OS-thread WServ work may need
+    // the kernel mutex while blocked in sync GL (create_bitmap), and the main
+    // thread must keep pumping the GL queue during retro_run.
     {
         const std::lock_guard<std::mutex> guard(scr->screen_mutex);
         scr->redraw(st.graphics_driver.get());
     }
-    kern->unlock();
 
     static bool logged = false;
     if (!logged) {

@@ -27,6 +27,7 @@
 
 extern "C" {
 #include <libavutil/imgutils.h>
+#include <libavutil/error.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 }
@@ -113,7 +114,10 @@ namespace eka2l1::drivers {
             const AVCodec *image_codec = avcodec_find_decoder(image_stream->codecpar->codec_id);
 
             if (!image_codec) {
-                LOG_ERROR(DRIVER_VID, "Can't find suitable decoder to decode video's image!");
+                LOG_ERROR(DRIVER_VID,
+                    "Can't find suitable decoder for video stream (codec_id={} fourcc={})!",
+                    static_cast<int>(image_stream->codecpar->codec_id),
+                    av_fourcc2str(image_stream->codecpar->codec_tag));
             } else {
                 image_codec_ctx_ = avcodec_alloc_context3(image_codec);
                 if (!image_codec_ctx_) {
@@ -137,7 +141,10 @@ namespace eka2l1::drivers {
             const AVCodec *audio_codec = avcodec_find_decoder(audio_stream->codecpar->codec_id);
 
             if (!audio_codec) {
-                LOG_ERROR(DRIVER_VID, "Can't find suitable decoder to decode video's image!");
+                LOG_ERROR(DRIVER_VID,
+                    "Can't find suitable decoder for audio stream (codec_id={} fourcc={})!",
+                    static_cast<int>(audio_stream->codecpar->codec_id),
+                    av_fourcc2str(audio_stream->codecpar->codec_tag));
             } else {
                 audio_codec_ctx_ = avcodec_alloc_context3(audio_codec);
                 if (!audio_codec_ctx_) {

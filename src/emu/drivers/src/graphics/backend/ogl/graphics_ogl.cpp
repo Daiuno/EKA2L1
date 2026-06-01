@@ -21,6 +21,7 @@
 #include <common/log.h>
 #include <common/platform.h>
 #include <common/rgb.h>
+#include <drivers/itc.h>
 #include <fstream>
 #include <sstream>
 
@@ -41,6 +42,34 @@
 #define IMGUI_IMPL_OPENGL_LOADER_GLAD
 
 namespace eka2l1::drivers {
+#if defined(EKA2L1_LIBRETRO)
+    namespace {
+        bool ogl_framebuffer_has_attachment(const GLenum attachment) {
+            GLint bound_fbo = 0;
+            glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound_fbo);
+
+            // GLES cannot query attachments on the default framebuffer (0).
+            if (bound_fbo == 0) {
+                return false;
+            }
+
+            GLint type = GL_NONE;
+            glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, attachment,
+                GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
+
+            if (glGetError() != GL_NO_ERROR) {
+                return false;
+            }
+
+            return type != GL_NONE;
+        }
+
+        bool ogl_current_framebuffer_complete() {
+            return glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+        }
+    }
+#endif
+
     static void gl_post_callback_for_error(const char *name, void *funcptr, int len_args, ...) {
         GLenum error_code;
         error_code = glad_glGetError();
@@ -835,6 +864,25 @@ namespace eka2l1::drivers {
         glEnable(GL_STENCIL_TEST);
         glDisable(GL_SCISSOR_TEST);
 
+#if defined(EKA2L1_LIBRETRO)
+        if (!ogl_framebuffer_has_attachment(GL_STENCIL_ATTACHMENT)) {
+            // Libretro HW FBO has no stencil attachment (hw_render.stencil=false).
+            // Fall back to a bounding-box scissor instead of stencil clipping.
+            eka2l1::rect bounds = to_clip.rects_[0];
+            for (std::size_t i = 1; i < to_clip.rects_.size(); i++) {
+                bounds.merge(to_clip.rects_[i]);
+            }
+
+            bounds.scale(scale);
+            glDisable(GL_STENCIL_TEST);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(bounds.top.x,
+                ((binding != nullptr) ? bounds.top.y : (current_fb_height - (bounds.top.y + bounds.size.y))),
+                bounds.size.x, bounds.size.y);
+            return;
+        }
+#endif
+
         glClearStencil(0);
         glClear(GL_STENCIL_BUFFER_BIT);
 
@@ -1002,6 +1050,20 @@ namespace eka2l1::drivers {
         default:
             return;
         }
+
+#if defined(EKA2L1_LIBRETRO)
+        if (enable) {
+            if (feature == drivers::graphics_feature::stencil_test &&
+                !ogl_framebuffer_has_attachment(GL_STENCIL_ATTACHMENT)) {
+                return;
+            }
+
+            if (feature == drivers::graphics_feature::depth_test &&
+                !ogl_framebuffer_has_attachment(GL_DEPTH_ATTACHMENT)) {
+                return;
+            }
+        }
+#endif
 
         if (enable) {
             glEnable(translated_feature);
@@ -1253,20 +1315,39 @@ namespace eka2l1::drivers {
         }
 
         if (clear_bits & draw_buffer_bit_depth_buffer) {
-            if (is_gles) {
-                glClearDepthf(color_to_clear[4]);
-            } else {
-                glClearDepth(color_to_clear[4]);
+#if defined(EKA2L1_LIBRETRO)
+            if (ogl_framebuffer_has_attachment(GL_DEPTH_ATTACHMENT))
+#endif
+            {
+                if (is_gles) {
+                    glClearDepthf(color_to_clear[4]);
+                } else {
+                    glClearDepth(color_to_clear[4]);
+                }
+                gl_flags |= GL_DEPTH_BUFFER_BIT;
             }
-            gl_flags |= GL_DEPTH_BUFFER_BIT;
         }
 
         if (clear_bits & draw_buffer_bit_stencil_buffer) {
-            glClearStencil(static_cast<GLint>(color_to_clear[5] * 255.0f));
-            gl_flags |= GL_STENCIL_BUFFER_BIT;
+#if defined(EKA2L1_LIBRETRO)
+            if (ogl_framebuffer_has_attachment(GL_STENCIL_ATTACHMENT))
+#endif
+            {
+                glClearStencil(static_cast<GLint>(color_to_clear[5] * 255.0f));
+                gl_flags |= GL_STENCIL_BUFFER_BIT;
+            }
         }
 
-        glClear(gl_flags);
+        if (gl_flags != 0) {
+#if defined(EKA2L1_LIBRETRO)
+            if (!ogl_current_framebuffer_complete()) {
+                LOG_WARN(DRIVER_GRAPHICS, "Skipping glClear: framebuffer incomplete");
+            } else
+#endif
+            {
+                glClear(gl_flags);
+            }
+        }
     }
 
     void ogl_graphics_driver::set_point_size(command &cmd) {
@@ -1970,6 +2051,34 @@ namespace eka2l1::drivers {
         }
     }
 
+    std::size_t ogl_graphics_driver::discard_pending_commands_with_status(int *status_ptr) {
+        if (!status_ptr) {
+            return 0;
+        }
+
+        std::size_t discarded = 0;
+
+        list_queue.discard_if([status_ptr, &discarded](command_list &list) {
+            if (!list.base_ || list.size_ == 0) {
+                return false;
+            }
+
+            for (std::size_t i = 0; i < list.size_; ++i) {
+                if (list.base_[i].status_ == status_ptr) {
+                    delete[] list.base_;
+                    list.base_ = nullptr;
+                    list.size_ = 0;
+                    ++discarded;
+                    return true;
+                }
+            }
+
+            return false;
+        });
+
+        return discarded;
+    }
+
     std::size_t ogl_graphics_driver::pump_pending_commands() {
         std::size_t lists_processed = 0;
 
@@ -1982,6 +2091,11 @@ namespace eka2l1::drivers {
             }
 
             for (std::size_t i = 0; i < list->size_; i++) {
+#if defined(EKA2L1_LIBRETRO)
+                if (libretro_sync_command_should_skip(list->base_[i])) {
+                    continue;
+                }
+#endif
                 dispatch(list->base_[i]);
             }
 

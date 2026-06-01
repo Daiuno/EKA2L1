@@ -23,7 +23,22 @@
 
 #include <drivers/graphics/backend/graphics_driver_shared.h>
 #include <drivers/graphics/buffer.h>
+#include <drivers/itc.h>
 #include <drivers/graphics/shader.h>
+
+#if defined(EKA2L1_LIBRETRO)
+namespace eka2l1::drivers {
+namespace {
+    handle *sync_handle_out_field(command &cmd, const std::uint64_t pinned_field) {
+        if (cmd.status_) {
+            return libretro_sync_get_handle_out(cmd);
+        }
+
+        return reinterpret_cast<handle *>(pinned_field);
+    }
+} // namespace
+} // namespace eka2l1::drivers
+#endif
 
 #include <vector>
 
@@ -223,7 +238,7 @@ namespace eka2l1::drivers {
     }
 
     void shared_graphics_driver::update_bitmap(drivers::handle h, const std::size_t size, const eka2l1::vec2 &offset,
-        const eka2l1::vec2 &dim, const void *data, const std::size_t pixels_per_line) {
+        const eka2l1::vec2 &dim, const void *data, const std::size_t pixels_per_line, const bool symbian_bgrx_pixels) {
         // Get our bitmap
         bitmap *bmp = get_bitmap(h);
 
@@ -238,13 +253,12 @@ namespace eka2l1::drivers {
         translate_bpp_to_format(bmp->bpp, internal_format, data_format, data_type, is_stricted());
 
 #if defined(EKA2L1_LIBRETRO)
-        // iOS libretro allocates 32 bpp bitmaps as RGBA (see translate_bpp_to_format)
-        // but Symbian screen chunks are BGRX. Convert once here so every path
-        // (WServ dispatch UpdateScreen, flexible_post, libretro upload) gets
-        // correct colours without duplicating logic in each caller.
+        // Symbian CPU screen chunks are BGRX; font atlas and other native RGBA
+        // uploads must keep their alpha channel. Callers pass symbian_bgrx_pixels
+        // only for WServ/dispatch screen paths and 32 bpp FBS bitmap cache uploads.
         const void *upload_ptr = data;
         std::vector<std::uint8_t> rgba_upload;
-        if (bmp->bpp == 32 && data_format == texture_format::rgba && data && dim.x > 0 && dim.y > 0) {
+        if (symbian_bgrx_pixels && bmp->bpp == 32 && data_format == texture_format::rgba && data && dim.x > 0 && dim.y > 0) {
             const std::size_t pixels =
                 static_cast<std::size_t>(dim.x) * static_cast<std::size_t>(dim.y);
             const std::size_t need = pixels * 4U;
@@ -322,7 +336,14 @@ namespace eka2l1::drivers {
         unpack_u64_to_2u32(cmd.data_[3], offset.x, offset.y);
         unpack_u64_to_2u32(cmd.data_[4], dim.x, dim.y);
 
-        update_bitmap(handle, size, offset, dim, data, pixels_per_line);
+        const bool symbian_bgrx_pixels = cmd.data_[6] != 0;
+
+        if (!data) {
+            LOG_WARN(DRIVER_GRAPHICS, "update_bitmap: null data pointer for handle 0x{:x}", handle);
+            return;
+        }
+
+        update_bitmap(handle, size, offset, dim, data, pixels_per_line, symbian_bgrx_pixels);
 
         delete[] data;
     }
@@ -354,9 +375,27 @@ namespace eka2l1::drivers {
     }
 
     void shared_graphics_driver::create_bitmap(command &cmd) {
+#if defined(EKA2L1_LIBRETRO)
+        if (libretro_sync_command_should_skip(cmd)) {
+            return;
+        }
+#endif
+
         eka2l1::vec2 size;
         std::uint32_t bpp = static_cast<std::uint32_t>(cmd.data_[1]);
+#if defined(EKA2L1_LIBRETRO)
+        drivers::handle *result = sync_handle_out_field(cmd, cmd.data_[2]);
+#else
         drivers::handle *result = reinterpret_cast<drivers::handle*>(cmd.data_[2]);
+#endif
+
+        if (!result) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] create_bitmap: no live sync output (opcode={}, status_ptr={}, data_2=0x{:x})",
+                cmd.opcode_, static_cast<const void *>(cmd.status_), cmd.data_[2]);
+            finish(cmd.status_, -1);
+            return;
+        }
 
         unpack_u64_to_2u32(cmd.data_[0], size.x, size.y);
 
@@ -499,12 +538,18 @@ namespace eka2l1::drivers {
     void shared_graphics_driver::destroy_bitmap(command &cmd) {
         drivers::handle h = cmd.data_[0];
 
-        if ((h & ~HANDLE_BITMAP) > bmp_textures.size()) {
-            LOG_ERROR(DRIVER_GRAPHICS, "Invalid bitmap handle to destroy");
+        if ((h & HANDLE_BITMAP) == 0) {
+            LOG_WARN(DRIVER_GRAPHICS, "destroy_bitmap: ignoring invalid handle 0x{:x}", h);
             return;
         }
 
-        bmp_textures[(h & ~HANDLE_BITMAP) - 1].reset();
+        const drivers::handle idx = (h & ~HANDLE_BITMAP);
+        if (idx == 0 || idx > bmp_textures.size()) {
+            LOG_WARN(DRIVER_GRAPHICS, "destroy_bitmap: ignoring out-of-range handle 0x{:x} (index={})", h, idx);
+            return;
+        }
+
+        bmp_textures[idx - 1].reset();
     }
 
     void shared_graphics_driver::resize_bitmap(command &cmd) {
@@ -537,7 +582,19 @@ namespace eka2l1::drivers {
         std::size_t data_size = static_cast<std::size_t>(cmd.data_[1]);
         drivers::shader_module_type mod_type = static_cast<drivers::shader_module_type>(cmd.data_[2]);
         std::string *compile_log = reinterpret_cast<std::string*>(cmd.data_[4]);
+#if defined(EKA2L1_LIBRETRO)
+        drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[3]);
+#else
         drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[3]);
+#endif
+
+        if (!store) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] create_shader_module: no live sync output (status_ptr={})",
+                static_cast<const void *>(cmd.status_));
+            finish(cmd.status_, -1);
+            return;
+        }
 
         auto obj = make_shader_module(this);
         if (!obj->create(this, data, data_size, mod_type, compile_log)) {
@@ -559,7 +616,13 @@ namespace eka2l1::drivers {
     void shared_graphics_driver::create_program(command &cmd) {
         drivers::handle vert_module_handle = static_cast<drivers::handle>(cmd.data_[0]);
         drivers::handle frag_module_handle = static_cast<drivers::handle>(cmd.data_[1]);
+#if defined(EKA2L1_LIBRETRO)
+        void **metadata = cmd.status_
+            ? reinterpret_cast<void **>(libretro_sync_get_metadata_out(cmd))
+            : reinterpret_cast<void **>(cmd.data_[2]);
+#else
         void **metadata = reinterpret_cast<void**>(cmd.data_[2]);
+#endif
         std::string *link_log = reinterpret_cast<std::string*>(cmd.data_[4]);
 
         auto obj = make_shader_program(this);
@@ -580,7 +643,19 @@ namespace eka2l1::drivers {
         std::unique_ptr<graphics_object> obj_casted = std::move(obj);
         drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+        drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[3]);
+#else
         drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[3]);
+#endif
+
+        if (!store) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] create_shader_program: no live sync output (status_ptr={})",
+                static_cast<const void *>(cmd.status_));
+            finish(cmd.status_, -1);
+            return;
+        }
 
         *store = res;
         finish(cmd.status_, 0);
@@ -626,7 +701,19 @@ namespace eka2l1::drivers {
             std::unique_ptr<graphics_object> obj_casted = std::move(obj_inst);
             drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+            drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[8]);
+#else
             drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[8]);
+#endif
+            if (!store) {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] create_texture: no live sync output (status_ptr={})",
+                    static_cast<const void *>(cmd.status_));
+                finish(cmd.status_, -1);
+                return;
+            }
+
             *store = res;
         } else {
             if (data != nullptr) {
@@ -663,7 +750,19 @@ namespace eka2l1::drivers {
             std::unique_ptr<graphics_object> obj_casted = std::move(obj_inst);
             drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+            drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[4]);
+#else
             drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[4]);
+#endif
+            if (!store) {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] create_buffer: no live sync output (status_ptr={})",
+                    static_cast<const void *>(cmd.status_));
+                finish(cmd.status_, -1);
+                return;
+            }
+
             *store = res;
 
             finish(cmd.status_, 0);
@@ -697,7 +796,19 @@ namespace eka2l1::drivers {
             std::unique_ptr<graphics_object> obj_casted = std::move(obj_inst);
             drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+            drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[3]);
+#else
             drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[3]);
+#endif
+            if (!store) {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] create_input_descriptor: no live sync output (status_ptr={})",
+                    static_cast<const void *>(cmd.status_));
+                finish(cmd.status_, -1);
+                return;
+            }
+
             *store = res;
 
             finish(cmd.status_, 0);
@@ -734,7 +845,19 @@ namespace eka2l1::drivers {
             std::unique_ptr<graphics_object> obj_casted = std::move(obj_inst);
             drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+            drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[3]);
+#else
             drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[3]);
+#endif
+            if (!store) {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] create_renderbuffer: no live sync output (status_ptr={})",
+                    static_cast<const void *>(cmd.status_));
+                finish(cmd.status_, -1);
+                return;
+            }
+
             *store = res;
 
             finish(cmd.status_, 0);
@@ -747,6 +870,12 @@ namespace eka2l1::drivers {
         std::uint32_t color_buffer_count = static_cast<std::uint32_t>(cmd.data_[2]);
         drivers::handle depth_buffer = static_cast<drivers::handle>(cmd.data_[3]);
         drivers::handle stencil_buffer = static_cast<drivers::handle>(cmd.data_[4]);
+
+        if (!color_buffers || !color_face_indicies || color_buffer_count == 0) {
+            LOG_ERROR(DRIVER_GRAPHICS, "create_framebuffer: invalid color attachment pointers (opcode={})", cmd.opcode_);
+            finish(cmd.status_, -1);
+            return;
+        }
 
         int depth_face_index, stencil_face_index;
         unpack_u64_to_2u32(cmd.data_[5], depth_face_index, stencil_face_index);
@@ -789,7 +918,19 @@ namespace eka2l1::drivers {
         std::unique_ptr<graphics_object> obj_casted = std::move(new_fb);
         drivers::handle res = append_graphics_object(obj_casted);
 
+#if defined(EKA2L1_LIBRETRO)
+        drivers::handle *store = sync_handle_out_field(cmd, cmd.data_[6]);
+#else
         drivers::handle *store = reinterpret_cast<drivers::handle*>(cmd.data_[6]);
+#endif
+        if (!store) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] create_framebuffer: no live sync output (status_ptr={})",
+                static_cast<const void *>(cmd.status_));
+            finish(cmd.status_, -1);
+            return;
+        }
+
         *store = res;
 
         finish(cmd.status_, 0);
@@ -1084,6 +1225,11 @@ namespace eka2l1::drivers {
     void shared_graphics_driver::dispatch(command &cmd) {
         switch (cmd.opcode_) {
         case graphics_driver_create_bitmap: {
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_bitmap(cmd);
             break;
         }
@@ -1119,30 +1265,60 @@ namespace eka2l1::drivers {
         }
 
         case graphics_driver_create_shader_module:
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_module(cmd);
             break;
 
         case graphics_driver_create_shader_program: {
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_program(cmd);
             break;
         }
 
         case graphics_driver_create_texture: {
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_texture(cmd);
             break;
         }
 
         case graphics_driver_create_buffer: {
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_buffer(cmd);
             break;
         }
 
         case graphics_driver_create_renderbuffer: {
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_renderbuffer(cmd);
             break;
         }
 
         case graphcis_driver_create_framebuffer:
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_framebuffer(cmd);
             break;
 
@@ -1197,6 +1373,11 @@ namespace eka2l1::drivers {
             break;
 
         case graphics_driver_create_input_descriptor:
+#if defined(EKA2L1_LIBRETRO)
+            if (libretro_sync_command_should_skip(cmd)) {
+                break;
+            }
+#endif
             create_input_descriptors(cmd);
             break;
 

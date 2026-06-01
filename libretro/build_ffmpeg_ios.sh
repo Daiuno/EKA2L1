@@ -17,11 +17,16 @@
 #       binary_dir : CMAKE_BINARY_DIR passed from cmake
 #
 # Environment overrides:
-#   FFMPEG_VERSION   FFmpeg tag (default: n6.1.1)
-#   FFMPEG_ARCH      iOS arch (default: arm64)
-#   FFMPEG_SDK       iphoneos | iphonesimulator (default: iphoneos)
-#   FFMPEG_MIN       minimum iOS deployment (default: 13.0)
-#   FFMPEG_JOBS      parallel make jobs (default: sysctl hw.ncpu)
+#   FFMPEG_VERSION              FFmpeg tag (default: n5.1.4 — must match
+#                               src/external/ffmpeg/include, libavcodec 59)
+#   FFMPEG_ARCH                 iOS arch (default: arm64)
+#   FFMPEG_SDK                  iphoneos | iphonesimulator (default: iphoneos)
+#   FFMPEG_MIN                  minimum iOS deployment (default: 13.0)
+#   FFMPEG_JOBS                 parallel make jobs (default: sysctl hw.ncpu)
+#   EKA2L1_FFMPEG_FORCE_REBUILD set to 1 to ignore cache and rebuild
+#
+# CONFIG_REV bumps whenever the --enable-decoder/demuxer set below changes so
+# build_ios.sh picks up new codecs without a manual rm -rf of external/ffmpeg/.
 
 set -euo pipefail
 
@@ -32,7 +37,7 @@ fi
 
 BINARY_DIR="$1"
 
-FFMPEG_VERSION="${FFMPEG_VERSION:-n6.1.1}"
+FFMPEG_VERSION="${FFMPEG_VERSION:-n5.1.4}"
 FFMPEG_ARCH="${FFMPEG_ARCH:-arm64}"
 FFMPEG_SDK="${FFMPEG_SDK:-iphoneos}"
 FFMPEG_MIN="${FFMPEG_MIN:-13.0}"
@@ -46,16 +51,48 @@ PREFIX_DIR="${WORK_DIR}/install"
 
 REQUIRED_LIBS=(libavcodec.a libavformat.a libavutil.a libswresample.a libswscale.a)
 
+# Bump when decoder/demuxer/parser flags change (must match ./configure below).
+CONFIG_REV="3"
+
+STAMP_FILE="${OUT_LIB_DIR}/.ffmpeg_config_rev"
+
 # ---------------------------------------------------------------------------
-# Short-circuit: the libs already exist.
+# Short-circuit: the libs already exist and match CONFIG_REV.
 # ---------------------------------------------------------------------------
+force_rebuild=0
+case "${EKA2L1_FFMPEG_FORCE_REBUILD:-0}" in
+    1|ON|on|YES|yes|TRUE|true) force_rebuild=1 ;;
+esac
+
 missing=0
 for l in "${REQUIRED_LIBS[@]}"; do
     [[ -f "${OUT_LIB_DIR}/${l}" ]] || { missing=1; break; }
 done
-if [[ $missing -eq 0 ]]; then
-    echo "[eka2l1-ffmpeg] All iOS libraries already present in ${OUT_LIB_DIR}"
+
+stamp_ok=0
+if [[ -f "${STAMP_FILE}" ]] && [[ "$(cat "${STAMP_FILE}")" == "${CONFIG_REV}" ]]; then
+    stamp_ok=1
+fi
+
+cleanup_ffmpeg_build_tree() {
+    for path in "${WORK_DIR}" "${OUT_LIB_DIR}"; do
+        if [[ -d "${path}" ]]; then
+            chmod -R u+w "${path}" 2>/dev/null || true
+            rm -rf "${path}"
+        fi
+    done
+    mkdir -p "${WORK_DIR}" "${OUT_LIB_DIR}"
+}
+
+if [[ $force_rebuild -eq 1 ]]; then
+    echo "[eka2l1-ffmpeg] EKA2L1_FFMPEG_FORCE_REBUILD=1 — rebuilding FFmpeg"
+    cleanup_ffmpeg_build_tree
+elif [[ $missing -eq 0 ]] && [[ $stamp_ok -eq 1 ]]; then
+    echo "[eka2l1-ffmpeg] All iOS libraries already present in ${OUT_LIB_DIR} (config rev ${CONFIG_REV})"
     exit 0
+elif [[ $missing -eq 0 ]] && [[ $stamp_ok -eq 0 ]]; then
+    echo "[eka2l1-ffmpeg] Decoder config changed (rev ${CONFIG_REV}) — rebuilding FFmpeg"
+    cleanup_ffmpeg_build_tree
 fi
 
 mkdir -p "${WORK_DIR}" "${OUT_LIB_DIR}"
@@ -95,8 +132,9 @@ cd "${SRC_DIR}"
 
 # Component selection covers EKA2L1's Symbian video/audio decoding needs:
 #   - AAC / MP3 / AMR for ringtones & app audio
-#   - H.264 / MPEG-4 / MJPEG for N-Gage cutscenes & app video
+#   - H.263 / H.264 / MPEG-4 / MJPEG for N-Gage splash & cutscenes (3GP)
 #   - MOV / 3GP / AVI demuxers (Symbian commonly packages those)
+# Keep in sync with the prebuilt Android libs under src/external/ffmpeg/android/.
 echo "[eka2l1-ffmpeg] Configuring FFmpeg ${FFMPEG_VERSION} for ${FFMPEG_SDK}/${FFMPEG_ARCH}"
 
 ./configure \
@@ -139,11 +177,14 @@ echo "[eka2l1-ffmpeg] Configuring FFmpeg ${FFMPEG_VERSION} for ${FFMPEG_SDK}/${F
     \
     --enable-decoder=aac \
     --enable-decoder=aac_latm \
+    --enable-decoder=amr \
     --enable-decoder=amrnb \
     --enable-decoder=amrwb \
     --enable-decoder=mp3 \
     --enable-decoder=pcm_s16le \
     --enable-decoder=pcm_s8 \
+    --enable-decoder=h263 \
+    --enable-decoder=h263p \
     --enable-decoder=h264 \
     --enable-decoder=mpeg4 \
     --enable-decoder=mpeg2video \
@@ -164,10 +205,13 @@ echo "[eka2l1-ffmpeg] Configuring FFmpeg ${FFMPEG_VERSION} for ${FFMPEG_SDK}/${F
     --enable-demuxer=avi \
     --enable-demuxer=aac \
     --enable-demuxer=amr \
+    --enable-demuxer=amrnb \
+    --enable-demuxer=amrwb \
     --enable-demuxer=pcm_s16le \
     --enable-demuxer=pcm_s8 \
     --enable-demuxer=wav \
     \
+    --enable-parser=h263 \
     --enable-parser=h264 \
     --enable-parser=mpeg4video \
     --enable-parser=mpegaudio \
@@ -197,6 +241,8 @@ for l in "${REQUIRED_LIBS[@]}"; do
     fi
     cp -f "${src}" "${OUT_LIB_DIR}/${l}"
 done
+
+echo "${CONFIG_REV}" > "${STAMP_FILE}"
 
 echo "[eka2l1-ffmpeg] Done. Artefacts:"
 ls -la "${OUT_LIB_DIR}"

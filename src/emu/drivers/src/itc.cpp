@@ -22,12 +22,397 @@
 #include <drivers/graphics/graphics.h>
 #include <drivers/itc.h>
 
-#include <chrono>
 #include <cstring>
+#include <functional>
+#include <list>
+#include <memory>
+#include <thread>
+#include <vector>
 
-using namespace std::chrono_literals;
+#if defined(EKA2L1_LIBRETRO)
+#include <chrono>
+#include <common/log.h>
+#include <drivers/graphics/backend/ogl/graphics_ogl.h>
+#include <mutex>
+
+namespace {
+    using namespace eka2l1;
+    using namespace eka2l1::drivers;
+
+    // Timed-out sync slots use -2 so the main thread can skip late queue work safely.
+    constexpr int kLibretroSyncPending = -100;
+    constexpr int kLibretroSyncAbandoned = -2;
+
+    // ~2 frames at 60 Hz: long enough for one retro_run pump, short enough that
+    // the host UI never feels frozen when the main thread misses a pump cycle.
+    constexpr auto kLibretroSyncGlWait = std::chrono::milliseconds(34);
+
+    // Sync ITC embeds pointers to waiter stack memory in queued commands. Pin
+    // every pointer into this slot so the main thread can pump safely later.
+    struct libretro_sync_slot {
+        int status = kLibretroSyncPending;
+        bool abandoned = false;
+        handle handle_out = 0;
+        std::uint8_t *metadata_ptr = nullptr;
+        std::vector<std::uint8_t> payload_copy;
+        std::vector<handle> fb_color_buffers;
+        std::vector<int> fb_color_faces;
+        std::vector<input_descriptor> input_descriptors_copy;
+    };
+
+    std::mutex libretro_sync_slot_pool_mutex;
+    // std::list keeps slot addresses stable while other syncs append to the pool.
+    std::list<std::unique_ptr<libretro_sync_slot>> libretro_sync_slot_pool;
+
+    void prune_libretro_sync_slot_pool() {
+        // Never prune abandoned (-2) slots: the main thread may have already
+        // popped a command that still references the slot's status_/handle_out.
+        libretro_sync_slot_pool.remove_if([](const std::unique_ptr<libretro_sync_slot> &entry) {
+            return entry && entry->status == 0 && !entry->abandoned;
+        });
+    }
+
+    libretro_sync_slot *find_sync_slot_by_status(int *status_ptr) {
+        if (!status_ptr) {
+            return nullptr;
+        }
+
+        for (auto &entry : libretro_sync_slot_pool) {
+            if (entry && &entry->status == status_ptr) {
+                return entry.get();
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool libretro_sync_allows_short_timeout(const std::uint32_t opcode) {
+        switch (opcode) {
+        case graphics_driver_create_bitmap:
+        case graphics_driver_create_shader_module:
+        case graphics_driver_create_shader_program:
+        case graphics_driver_create_buffer:
+        case graphics_driver_create_input_descriptor:
+        case graphics_driver_create_texture:
+        case graphics_driver_create_renderbuffer:
+        case graphcis_driver_create_framebuffer:
+            return true;
+
+        default:
+            return false;
+        }
+    }
+
+    bool libretro_sync_command_should_skip_impl(const command &cmd) {
+        if (!libretro_sync_allows_short_timeout(cmd.opcode_)) {
+            return false;
+        }
+
+        // Builder/async recreate commands have no status_ — only sync ITC uses the pool.
+        if (!cmd.status_) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> pool_guard(libretro_sync_slot_pool_mutex);
+
+        libretro_sync_slot *slot = find_sync_slot_by_status(cmd.status_);
+
+        if (!slot) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] skip orphaned sync GL opcode={} status_ptr={}",
+                cmd.opcode_, static_cast<const void *>(cmd.status_));
+            return true;
+        }
+
+        if (slot->abandoned || slot->status == kLibretroSyncAbandoned) {
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] skip abandoned sync GL opcode={} status_ptr={} slot_status={}",
+                cmd.opcode_, static_cast<const void *>(cmd.status_), slot->status);
+            return true;
+        }
+
+        return false;
+    }
+
+    libretro_sync_slot *find_live_sync_slot(int *status_ptr) {
+        if (!status_ptr) {
+            return nullptr;
+        }
+
+        std::lock_guard<std::mutex> pool_guard(libretro_sync_slot_pool_mutex);
+
+        libretro_sync_slot *slot = find_sync_slot_by_status(status_ptr);
+        if (!slot || slot->abandoned || slot->status == kLibretroSyncAbandoned) {
+            return nullptr;
+        }
+
+        return slot;
+    }
+
+    std::uint64_t current_thread_hash() {
+        return static_cast<std::uint64_t>(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    }
+
+    const char *sync_gl_opcode_name(const std::uint32_t opcode) {
+        switch (opcode) {
+        case graphics_driver_create_bitmap:
+            return "create_bitmap";
+        case graphics_driver_create_shader_module:
+            return "create_shader_module";
+        case graphics_driver_create_shader_program:
+            return "create_shader_program";
+        case graphics_driver_create_buffer:
+            return "create_buffer";
+        case graphics_driver_create_input_descriptor:
+            return "create_input_descriptor";
+        case graphics_driver_create_texture:
+            return "create_texture";
+        case graphics_driver_create_renderbuffer:
+            return "create_renderbuffer";
+        case graphcis_driver_create_framebuffer:
+            return "create_framebuffer";
+        case graphics_driver_read_bitmap:
+            return "read_bitmap";
+        case graphics_driver_read_framebuffer:
+            return "read_framebuffer";
+        default:
+            return "sync_gl";
+        }
+    }
+
+    bool validate_pinned_sync_outputs(const command &cmd) {
+        switch (cmd.opcode_) {
+        case graphics_driver_create_bitmap:
+            return cmd.data_[2] != 0;
+
+        case graphics_driver_create_shader_module:
+            return cmd.data_[3] != 0;
+
+        case graphics_driver_create_shader_program:
+            return cmd.data_[3] != 0;
+
+        case graphics_driver_create_buffer:
+            return cmd.data_[4] != 0;
+
+        case graphics_driver_create_input_descriptor:
+            return cmd.data_[3] != 0;
+
+        case graphics_driver_create_texture:
+            return cmd.data_[8] != 0;
+
+        case graphics_driver_create_renderbuffer:
+            return cmd.data_[3] != 0;
+
+        case graphcis_driver_create_framebuffer:
+            return cmd.data_[6] != 0;
+
+        default:
+            return true;
+        }
+    }
+
+    void pin_libretro_sync_command(command &cmd, libretro_sync_slot &slot, const bool pin_payload) {
+        slot.status = kLibretroSyncPending;
+        slot.abandoned = false;
+        slot.handle_out = 0;
+        slot.metadata_ptr = nullptr;
+        cmd.status_ = &slot.status;
+
+        if (!pin_payload) {
+            return;
+        }
+
+        switch (cmd.opcode_) {
+        case graphics_driver_create_bitmap:
+            cmd.data_[2] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+
+        case graphics_driver_create_shader_module: {
+            const auto data_size = static_cast<std::size_t>(cmd.data_[1]);
+            const char *source = reinterpret_cast<const char *>(cmd.data_[0]);
+
+            if (source && data_size > 0) {
+                slot.payload_copy.resize(data_size);
+                std::memcpy(slot.payload_copy.data(), source, data_size);
+                cmd.data_[0] = reinterpret_cast<std::uint64_t>(slot.payload_copy.data());
+            }
+
+            cmd.data_[3] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+        }
+
+        case graphics_driver_create_shader_program:
+            cmd.data_[2] = reinterpret_cast<std::uint64_t>(&slot.metadata_ptr);
+            cmd.data_[3] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+
+        case graphics_driver_create_buffer: {
+            const auto initial_size = static_cast<std::size_t>(cmd.data_[1]);
+            const void *initial_data = reinterpret_cast<const void *>(cmd.data_[0]);
+
+            if (initial_data && initial_size > 0) {
+                slot.payload_copy.resize(initial_size);
+                std::memcpy(slot.payload_copy.data(), initial_data, initial_size);
+                cmd.data_[0] = reinterpret_cast<std::uint64_t>(slot.payload_copy.data());
+            }
+
+            cmd.data_[4] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+        }
+
+        case graphics_driver_create_input_descriptor: {
+            const auto count = static_cast<std::uint32_t>(cmd.data_[1]);
+            const auto *descs = reinterpret_cast<const input_descriptor *>(cmd.data_[0]);
+
+            if (descs && count > 0) {
+                slot.input_descriptors_copy.assign(descs, descs + count);
+                cmd.data_[0] = reinterpret_cast<std::uint64_t>(slot.input_descriptors_copy.data());
+            }
+
+            cmd.data_[3] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+        }
+
+        case graphics_driver_create_texture: {
+            const auto data_size = static_cast<std::size_t>(cmd.data_[2]);
+            const void *data = reinterpret_cast<const void *>(cmd.data_[1]);
+
+            if (data && data_size > 0) {
+                slot.payload_copy.resize(data_size);
+                std::memcpy(slot.payload_copy.data(), data, data_size);
+                cmd.data_[1] = reinterpret_cast<std::uint64_t>(slot.payload_copy.data());
+            }
+
+            cmd.data_[8] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+        }
+
+        case graphics_driver_create_renderbuffer:
+            cmd.data_[3] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+
+        case graphcis_driver_create_framebuffer: {
+            const auto color_buffer_count = static_cast<std::uint32_t>(cmd.data_[2]);
+            const auto *color_buffers = reinterpret_cast<const handle *>(cmd.data_[0]);
+            const auto *color_face_indicies = reinterpret_cast<const int *>(cmd.data_[1]);
+
+            if (color_buffers && color_face_indicies && color_buffer_count > 0) {
+                slot.fb_color_buffers.assign(color_buffers, color_buffers + color_buffer_count);
+                slot.fb_color_faces.assign(color_face_indicies, color_face_indicies + color_buffer_count);
+                cmd.data_[0] = reinterpret_cast<std::uint64_t>(slot.fb_color_buffers.data());
+                cmd.data_[1] = reinterpret_cast<std::uint64_t>(slot.fb_color_faces.data());
+            } else {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] create_framebuffer pin skipped: colors={} faces={} count={}",
+                    static_cast<const void *>(color_buffers), static_cast<const void *>(color_face_indicies),
+                    color_buffer_count);
+            }
+
+            cmd.data_[6] = reinterpret_cast<std::uint64_t>(&slot.handle_out);
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+}
+#endif
 
 namespace eka2l1::drivers {
+#if defined(EKA2L1_LIBRETRO)
+    bool libretro_sync_command_should_skip(const command &cmd) {
+        return libretro_sync_command_should_skip_impl(cmd);
+    }
+
+    drivers::handle *libretro_sync_get_handle_out(command &cmd) {
+        libretro_sync_slot *slot = find_live_sync_slot(cmd.status_);
+        return slot ? &slot->handle_out : nullptr;
+    }
+
+    std::uint8_t **libretro_sync_get_metadata_out(command &cmd) {
+        libretro_sync_slot *slot = find_live_sync_slot(cmd.status_);
+        return slot ? &slot->metadata_ptr : nullptr;
+    }
+#endif
+
+#if defined(EKA2L1_LIBRETRO)
+    static int send_sync_command(graphics_driver *drv, command cmd, libretro_sync_slot **out_slot = nullptr) {
+        prune_libretro_sync_slot_pool();
+
+        auto slot_entry = std::make_unique<libretro_sync_slot>();
+        libretro_sync_slot *slot = slot_entry.get();
+
+        {
+            std::lock_guard<std::mutex> pool_guard(libretro_sync_slot_pool_mutex);
+            libretro_sync_slot_pool.push_back(std::move(slot_entry));
+            slot = libretro_sync_slot_pool.back().get();
+        }
+
+        pin_libretro_sync_command(cmd, *slot, libretro_sync_allows_short_timeout(cmd.opcode_));
+
+        if (libretro_sync_allows_short_timeout(cmd.opcode_) && !validate_pinned_sync_outputs(cmd)) {
+            LOG_ERROR(DRIVER_GRAPHICS,
+                "[libretro] sync GL pin failed opcode={} ({}) thread=0x{:x}",
+                cmd.opcode_, sync_gl_opcode_name(cmd.opcode_), current_thread_hash());
+        }
+
+        if (out_slot) {
+            *out_slot = slot;
+        }
+
+        command_list cmd_list(1);
+        cmd_list.renew();
+
+        cmd_list.size_ = 1;
+        *cmd_list.base_ = cmd;
+
+        drv->submit_command_list(cmd_list);
+
+        bool timed_out = false;
+
+        {
+            std::unique_lock<std::mutex> ulock(drv->mut_);
+            const auto wait_for_completion = [&]() {
+                return slot->status != kLibretroSyncPending || drv->aborted();
+            };
+
+            if (libretro_sync_allows_short_timeout(cmd.opcode_)) {
+                if (!drv->cond_.wait_for(ulock, kLibretroSyncGlWait, wait_for_completion)) {
+                    timed_out = true;
+                }
+            } else {
+                drv->cond_.wait(ulock, wait_for_completion);
+            }
+        }
+
+        if (timed_out) {
+            slot->abandoned = true;
+
+            std::size_t discarded = 0;
+            if (auto *ogl = dynamic_cast<ogl_graphics_driver *>(drv)) {
+                discarded = ogl->discard_pending_commands_with_status(&slot->status);
+            }
+
+            slot->status = kLibretroSyncAbandoned;
+
+            LOG_WARN(DRIVER_GRAPHICS,
+                "[libretro] sync GL timeout (~{}ms) opcode={} ({}) thread=0x{:x} discarded={} — skipping wait",
+                static_cast<int>(kLibretroSyncGlWait.count()), cmd.opcode_,
+                sync_gl_opcode_name(cmd.opcode_), current_thread_hash(), discarded);
+
+            if (discarded == 0) {
+                LOG_WARN(DRIVER_GRAPHICS,
+                    "[libretro] sync GL timeout: command already popped by main thread — pump will skip via slot pool");
+            }
+
+            return -1;
+        }
+
+        return slot->status;
+    }
+#else
     static int send_sync_command(graphics_driver *drv, command cmd) {
         int status = -100;
         cmd.status_ = &status;
@@ -40,8 +425,6 @@ namespace eka2l1::drivers {
 
         drv->submit_command_list(cmd_list);
 
-        // submit_command_list transfers list ownership to the queue; do not
-        // touch cmd_list.base_ after submit.
         {
             std::unique_lock<std::mutex> ulock(drv->mut_);
             drv->cond_.wait(ulock, [&]() { return status != -100 || drv->aborted(); });
@@ -49,6 +432,19 @@ namespace eka2l1::drivers {
 
         return status;
     }
+#endif
+
+#if defined(EKA2L1_LIBRETRO)
+    static drivers::handle send_sync_handle_command(graphics_driver *driver, command cmd) {
+        libretro_sync_slot *slot = nullptr;
+
+        if (send_sync_command(driver, cmd, &slot) != 0 || !slot) {
+            return 0;
+        }
+
+        return slot->handle_out;
+    }
+#endif
 
     static std::uint64_t make_data_copy(const void *source, const std::size_t size) {
         if (!source) {
@@ -62,12 +458,15 @@ namespace eka2l1::drivers {
     }
 
     drivers::handle create_bitmap(graphics_driver *driver, const eka2l1::vec2 &size, const std::uint32_t bpp) {
-        drivers::handle handle_num = 0;
-
         command cmd;
         cmd.opcode_ = graphics_driver_create_bitmap;
         cmd.data_[0] = PACK_2U32_TO_U64(size.x, size.y);
         cmd.data_[1] = bpp;
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[2] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -75,57 +474,81 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
     
     drivers::handle create_shader_module(graphics_driver *driver, const char *data, const std::size_t size, const shader_module_type mtype, std::string *compile_log) {
-        drivers::handle handle_num = 0;
-
         command cmd;
         cmd.opcode_ = graphics_driver_create_shader_module;
         cmd.data_[0] = reinterpret_cast<std::uint64_t>(data);
         cmd.data_[1] = size;
         cmd.data_[2] = static_cast<std::uint64_t>(mtype);
-        cmd.data_[3] = reinterpret_cast<std::uint64_t>(&handle_num);
         cmd.data_[4] = reinterpret_cast<std::uint64_t>(compile_log);
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
+        cmd.data_[3] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
             return 0;
         }
 
         return handle_num;
+#endif
     }
 
     drivers::handle create_shader_program(graphics_driver *driver, drivers::handle vert_mod, drivers::handle frag_mod, shader_program_metadata *metadata, std::string *link_log) {
-        drivers::handle handle_num = 0;
-        std::uint8_t *metadata_ptr = nullptr;
-
         command cmd;
         cmd.opcode_ = graphics_driver_create_shader_program;
         cmd.data_[0] = vert_mod;
         cmd.data_[1] = frag_mod;
+        cmd.data_[4] = reinterpret_cast<std::uint64_t>(link_log);
+
+#if defined(EKA2L1_LIBRETRO)
+        libretro_sync_slot *slot = nullptr;
+
+        if (send_sync_command(driver, cmd, &slot) != 0 || !slot) {
+            return 0;
+        }
+
+        if (slot->metadata_ptr && metadata) {
+            metadata->metadata_ = slot->metadata_ptr;
+        }
+
+        return slot->handle_out;
+#else
+        drivers::handle handle_num = 0;
+        std::uint8_t *metadata_ptr = nullptr;
+
         cmd.data_[2] = reinterpret_cast<std::uint64_t>(&metadata_ptr);
         cmd.data_[3] = reinterpret_cast<std::uint64_t>(&handle_num);
-        cmd.data_[4] = reinterpret_cast<std::uint64_t>(link_log);
 
         if (send_sync_command(driver, cmd) != 0) {
             return 0;
         }
 
-        if (metadata_ptr && metadata)
+        if (metadata_ptr && metadata) {
             metadata->metadata_ = metadata_ptr;
+        }
 
         return handle_num;
+#endif
     }
 
     drivers::handle create_buffer(graphics_driver *driver, const void *initial_data, const std::size_t initial_size, const buffer_upload_hint upload_hint) {
-        drivers::handle handle_num = 0;
-
         command cmd;
         cmd.opcode_ = graphics_driver_create_buffer;
         cmd.data_[0] = reinterpret_cast<std::uint64_t>(initial_data);
         cmd.data_[1] = initial_size;
         cmd.data_[2] = static_cast<std::uint64_t>(upload_hint);
         cmd.data_[3] = 0;
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[4] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -133,16 +556,20 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
     
     drivers::handle create_input_descriptors(graphics_driver *driver, input_descriptor *descriptors, const std::uint32_t count) {
-        drivers::handle handle_num = 0;
-
         command cmd;
         cmd.opcode_ = graphics_driver_create_input_descriptor;
         cmd.data_[0] = reinterpret_cast<std::uint64_t>(descriptors);
         cmd.data_[1] = count;
         cmd.data_[2] = 0;
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[3] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -150,14 +577,13 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
 
     drivers::handle create_texture(graphics_driver *driver, const std::uint8_t dim, const std::uint8_t mip_levels,
         drivers::texture_format internal_format, drivers::texture_format data_format, drivers::texture_data_type data_type,
         const void *data, const std::size_t data_size, const eka2l1::vec3 &size, const std::size_t pixels_per_line,
         const std::uint32_t unpack_alignment) {
-        drivers::handle handle_num = 0;
-
         command cmd;
 
         cmd.opcode_ = graphics_driver_create_texture;
@@ -170,6 +596,11 @@ namespace eka2l1::drivers {
         cmd.data_[5] = PACK_2U32_TO_U64(size.x, size.y);
         cmd.data_[6] = PACK_2U32_TO_U64(size.z, 0);
         cmd.data_[7] = 0;
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[8] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -177,16 +608,21 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
     
     drivers::handle create_renderbuffer(graphics_driver *driver, const eka2l1::vec2 &size, const drivers::texture_format internal_format) {
-        drivers::handle handle_num = 0;
         command cmd;
 
         cmd.opcode_ = graphics_driver_create_renderbuffer;
         cmd.data_[0] = PACK_2U32_TO_U64(size.x, size.y);
         cmd.data_[1] = static_cast<std::uint64_t>(internal_format);
         cmd.data_[2] = 0;
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[3] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -194,12 +630,12 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
     
     drivers::handle create_framebuffer(graphics_driver *driver, const drivers::handle *color_buffers, const int *color_face_indicies,
         const std::uint32_t color_buffer_count, drivers::handle depth_buffer, const int depth_face_index,
         drivers::handle stencil_buffer, const int stencil_face_index) {
-        drivers::handle handle_num = 0;
         command cmd;
 
         cmd.opcode_ = graphcis_driver_create_framebuffer;
@@ -209,6 +645,11 @@ namespace eka2l1::drivers {
         cmd.data_[3] = depth_buffer;
         cmd.data_[4] = stencil_buffer;
         cmd.data_[5] = PACK_2U32_TO_U64(depth_face_index, stencil_face_index);
+
+#if defined(EKA2L1_LIBRETRO)
+        return send_sync_handle_command(driver, cmd);
+#else
+        drivers::handle handle_num = 0;
         cmd.data_[6] = reinterpret_cast<std::uint64_t>(&handle_num);
 
         if (send_sync_command(driver, cmd) != 0) {
@@ -216,6 +657,7 @@ namespace eka2l1::drivers {
         }
 
         return handle_num;
+#endif
     }
     
     bool read_bitmap(graphics_driver *driver, drivers::handle h, const eka2l1::point &pos, const eka2l1::object_size &size,
@@ -315,17 +757,25 @@ namespace eka2l1::drivers {
     }
 
     void graphics_command_builder::update_bitmap(drivers::handle h, const char *data, const std::size_t size,
-        const eka2l1::vec2 &offset, const eka2l1::vec2 &dim, const std::size_t pixels_per_line, const bool need_copy) {
+        const eka2l1::vec2 &offset, const eka2l1::vec2 &dim, const std::size_t pixels_per_line, const bool need_copy,
+        const bool symbian_bgrx_pixels) {
         // Copy data
         command *cmd = list_.retrieve_next();
         cmd->opcode_ = graphics_driver_update_bitmap;
 
         cmd->data_[0] = h;
+#if defined(EKA2L1_LIBRETRO)
+        // Always heap-copy on libretro: async lists may be pumped after the OS thread
+        // returns from a timed-out sync and its transient buffers are gone.
+        cmd->data_[1] = make_data_copy(data, size);
+#else
         cmd->data_[1] = (need_copy ? make_data_copy(data, size) : reinterpret_cast<std::uint64_t>(data));
+#endif
         cmd->data_[2] = size;
         cmd->data_[3] = PACK_2U32_TO_U64(offset.x, offset.y);
         cmd->data_[4] = PACK_2U32_TO_U64(dim.x, dim.y);
         cmd->data_[5] = pixels_per_line;
+        cmd->data_[6] = symbian_bgrx_pixels ? 1ULL : 0ULL;
     }
 
     void graphics_command_builder::update_texture(drivers::handle h, const char *data, const std::size_t size, const std::uint8_t lvl,

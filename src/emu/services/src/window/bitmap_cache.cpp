@@ -315,10 +315,12 @@ namespace eka2l1::epoc {
             char *data_pointer = reinterpret_cast<char *>(bmp->data_pointer(fbss_));
             std::uint32_t raw_size = 0;
             std::size_t pixels_per_line = 0;
+            std::uint32_t upload_bpp = suit_bpp;
 
             const std::uint32_t compressed_size = bmp->header_.bitmap_size - bmp->header_.header_len;
 
             if (bmp->uid_ == epoc::NVG_BITMAP_UID_REV2) {
+                upload_bpp = 32;
                 // Skip the header!!
                 utils::akn_icon_header *header_icon = reinterpret_cast<utils::akn_icon_header *>(data_pointer);
                 data_pointer += header_icon->header_size_;
@@ -466,10 +468,15 @@ namespace eka2l1::epoc {
                     delete[] data_pointer;
                     data_pointer = newly_pointer;
                 }
+
+                upload_bpp = bpp;
             }
 
             if (builder) {
-                builder->update_bitmap(driver_textures[idx], data_pointer, raw_size, { 0, 0 }, bmp->header_.size_pixels, pixels_per_line, false);
+                // Symbian FBS 32 bpp chunks are BGRX; NVG/lunasvg and converted RGBA paths are not.
+                const bool symbian_bgrx = (upload_bpp == 32 && bmp->uid_ != epoc::NVG_BITMAP_UID_REV2);
+                builder->update_bitmap(driver_textures[idx], data_pointer, raw_size, { 0, 0 }, bmp->header_.size_pixels,
+                    pixels_per_line, false, symbian_bgrx);
             }
 
             if (update_cmd) {
