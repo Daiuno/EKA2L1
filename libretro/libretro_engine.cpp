@@ -345,12 +345,89 @@ void register_kernel_debug_callbacks(core_state &st) {
     }
 }
 
+// Replace firmware FEP DLLs with host-bridged patches (same as Android/Qt
+// stage-two init). avkonfep_general.dll routes text input through
+// EHUIOpenGlobalTextView → ehui_open_input_view → retro_eka2l1 input callbacks.
+void install_host_bridge_fep_patches(eka2l1::system *symsys) {
+    if (!symsys) {
+        return;
+    }
+
+    const epocver symbian_ver = symsys->get_symbian_version_use();
+    io_system *io = symsys->get_io_system();
+    if (!io) {
+        return;
+    }
+
+    struct patch_entry {
+        const char16_t *firmware_path;
+        const char *patch_rel;
+        epocver min_ver;
+        const char *label;
+        bool required_for_text_input;
+    };
+
+    static constexpr patch_entry kPatches[] = {
+        { u"Z:\\sys\\bin\\avkonfep.dll", "patch/avkonfep_general.dll",
+          epocver::epoc93fp1, "avkonfep (host IME → HUI input dialog)", true },
+        { u"Z:\\sys\\bin\\goommonitor.dll", "patch/goommonitor_general.dll",
+          epocver::epoc94, "goommonitor", false },
+    };
+
+    std::string cwd;
+    eka2l1::common::get_current_directory(cwd);
+
+    for (const patch_entry &entry : kPatches) {
+        if (symbian_ver < entry.min_ver) {
+            continue;
+        }
+
+        const std::string source = eka2l1::absolute_path(entry.patch_rel, cwd);
+        if (!eka2l1::common::exists(source)) {
+            if (entry.required_for_text_input) {
+                EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                    "[eka2l1-lr][input] missing %s at %s — FEP text input will "
+                    "NOT reach frontend callbacks. Rebuild core with "
+                    "EKA2L1_BUILD_PATCH=ON (Symbian SDK).\n",
+                    entry.patch_rel, source.c_str());
+            }
+            continue;
+        }
+
+        const auto dest_opt = io->get_raw_path(entry.firmware_path);
+        if (!dest_opt.has_value()) {
+            EKA2L1_LR_LOG(RETRO_LOG_WARN,
+                "[eka2l1-lr][input] firmware path not found for %s\n",
+                entry.label);
+            continue;
+        }
+
+        const std::string dest = eka2l1::common::ucs2_to_utf8(dest_opt.value());
+        const std::string backup = dest + ".bak";
+        if (eka2l1::common::exists(dest) && !eka2l1::common::exists(backup)) {
+            eka2l1::common::move_file(dest, backup);
+        }
+
+        if (!eka2l1::common::copy_file(source, dest, true)) {
+            EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+                "[eka2l1-lr][input] failed to install %s → %s\n",
+                source.c_str(), dest.c_str());
+            continue;
+        }
+
+        EKA2L1_LR_LOG(RETRO_LOG_INFO,
+            "[eka2l1-lr][input] installed %s → %s\n",
+            entry.label, dest.c_str());
+    }
+}
+
 bool engine_mount_z_and_packages(core_state &st) {
     const std::string storage = st.config->storage;
     st.symsys->mount(::drive_z, ::drive_media::rom,
         eka2l1::add_path(storage, "drives/z/"),
         ::io_attrib_internal | ::io_attrib_write_protected);
 
+    install_host_bridge_fep_patches(st.symsys.get());
     st.symsys->initialize_user_parties();
 
     if (auto *pkg = st.symsys->get_packages()) {

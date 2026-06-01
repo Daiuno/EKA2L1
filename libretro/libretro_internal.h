@@ -151,6 +151,12 @@ void engine_clear_teardown_cooldown();
 // Finish stage two + OS thread once GL is live (also restarts a missing OS thread).
 void complete_deferred_game_boot(core_state &st);
 
+// Tear down pending Symbian dialog callbacks (unload / deinit).
+void reset_input_dialog_frontend(void);
+
+// Apply host submit_input / submit_question queued from UI thread (retro_run only).
+void flush_pending_dialog_submits(void);
+
 // Drop runtime workers and tear down a stale symsys when retro_unload_game was
 // skipped (e.g. after guest-crash SHUTDOWN).
 void engine_reset_stale_session_for_reload(core_state &st);

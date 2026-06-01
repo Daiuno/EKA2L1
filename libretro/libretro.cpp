@@ -334,6 +334,7 @@ RETRO_API void retro_deinit(void) {
     // retro_unload_game() already tears the session down; avoid a second
     // stop_os_thread join when the frontend unloads then immediately deinits.
     if (!st.symsys && !st.stage_one_started && !os_thread_is_running()) {
+        reset_input_dialog_frontend();
         clear_extension_caches();
         env_cb         = nullptr;
         video_cb       = nullptr;
@@ -351,6 +352,7 @@ RETRO_API void retro_deinit(void) {
         std::lock_guard<std::mutex> guard(st.lock);
         engine_shutdown_game_session(st);
     }
+    reset_input_dialog_frontend();
     clear_extension_caches();
 
     env_cb         = nullptr;
@@ -452,6 +454,7 @@ RETRO_API void retro_run(void) {
         pump_all_pending_graphics(st);
     }
 
+    flush_pending_dialog_submits();
     poll_input();
 
     if (st.gl_ready && st.graphics_driver) {
@@ -574,6 +577,7 @@ RETRO_API void retro_unload_game(void) {
         std::lock_guard<std::mutex> guard(st.lock);
         engine_shutdown_game_session(st);
     }
+    reset_input_dialog_frontend();
 }
 
 RETRO_API unsigned retro_get_region(void) {

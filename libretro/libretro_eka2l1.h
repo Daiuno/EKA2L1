@@ -78,7 +78,7 @@ extern "C" {
  * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
  * returned integer.
  */
-#define RETRO_EKA2L1_EXTENSION_VERSION 12
+#define RETRO_EKA2L1_EXTENSION_VERSION 14
 
 LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
 
@@ -361,6 +361,64 @@ retro_eka2l1_install_game(const char *path, retro_eka2l1_install_game_result *ou
  * ready or if the UID is not present in the AppList.
  */
 LIBRETRO_EKA2L1_API bool retro_eka2l1_launch_app(uint32_t uid);
+
+/* ===========================================================================
+ * Text / question dialogs (Symbian HUI + Notifier)
+ * ===========================================================================
+ * Mirrors `eka2l1::drivers::ui::input_dialog.h` and the Android
+ * `Emulator.showInputDialog` / `showQuestionDialog` flow.
+ *
+ * Threading:
+ *   - Request callbacks fire on the libretro thread (inside `retro_run`).
+ *   - Frontend MUST dispatch UI to the main thread, then call the submit
+ *     helpers when the user acts (from any thread — the core is thread-safe).
+ *   - Do NOT call submit helpers synchronously inside the request callback
+ *     unless you intentionally want an immediate cancel (empty / no).
+ *
+ * Input dialog:
+ *   - `max_length >= 0` — show a text field prefilled with `initial_text`.
+ *   - `max_length < 0`  — Symbian closed the dialog programmatically
+ *     (`ehui_close_input_view`); dismiss any visible UI without submitting.
+ *   - `retro_eka2l1_submit_input(text)` — user confirmed; pass NULL or "" to
+ *     cancel / close (matches Android `submitInput("")`).
+ *
+ * Question dialog (Notifier — independent from the text input dialog above):
+ *   - Triggered via `retro_eka2l1_question_dialog_callback_t` with display
+ *     labels in `button_yes` / `button_no` (UTF-8). These are UI labels only;
+ *     they are NOT passed to `retro_eka2l1_submit_question_response`.
+ *   - Empty `button_yes` → platform default "OK"; empty `button_no` → "Cancel".
+ *   - `retro_eka2l1_submit_question_response(value)` — single integer result:
+ *       1 — user tapped the positive button (`button_yes` / OK).
+ *       0 — user tapped the negative button (`button_no` / Cancel).
+ *     There is no programmatic-dismiss callback for question dialogs (unlike
+ *     text input's `max_length < 0`). Dismiss your UI after calling submit.
+ *   - Does NOT call or affect `close_input_view` / text-input state.
+ */
+typedef struct retro_eka2l1_input_dialog_request {
+    const char *initial_text; /* UTF-8, may be "" */
+    int         max_length;   /* Symbian limit; < 0 = programmatic close */
+} retro_eka2l1_input_dialog_request;
+
+typedef struct retro_eka2l1_question_dialog_request {
+    const char *text;        /* UTF-8, lines joined with '\n' */
+    const char *button_yes;  /* empty → platform default "OK" */
+    const char *button_no;   /* empty → platform default "Cancel" */
+} retro_eka2l1_question_dialog_request;
+
+typedef void (*retro_eka2l1_input_dialog_callback_t)(
+    const retro_eka2l1_input_dialog_request *request);
+typedef void (*retro_eka2l1_question_dialog_callback_t)(
+    const retro_eka2l1_question_dialog_request *request);
+
+LIBRETRO_EKA2L1_API void retro_eka2l1_set_input_dialog_callback(
+    retro_eka2l1_input_dialog_callback_t callback);
+LIBRETRO_EKA2L1_API void retro_eka2l1_set_question_dialog_callback(
+    retro_eka2l1_question_dialog_callback_t callback);
+
+LIBRETRO_EKA2L1_API void retro_eka2l1_submit_input(const char *text_utf8);
+
+/* `value`: 0 = negative button (`button_no`), 1 = positive (`button_yes`). */
+LIBRETRO_EKA2L1_API void retro_eka2l1_submit_question_response(int value);
 
 /* ===========================================================================
  * Misc helpers

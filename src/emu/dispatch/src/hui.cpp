@@ -55,9 +55,13 @@ namespace eka2l1::dispatch {
         }
 
         controller.set_notify_info(epoc::notify_info(status, kern->crr_thread()));
+        LOG_INFO(HLE_DISPATCHER, "ehui_open_input_view (HUI text-input bridge) max_length={}", max_length);
         if (!drivers::ui::open_input_view(initial_text->to_std_string(kern->crr_process()), max_length, [&controller](const std::u16string &result) {
             controller.on_input_view_complete(result);
         })) {
+            controller.set_notify_info(epoc::notify_info{});
+            LOG_WARN(HLE_DISPATCHER,
+                "ehui_open_input_view: host UI rejected — cleared pending notify");
             return epoc::error_in_use;
         }
 

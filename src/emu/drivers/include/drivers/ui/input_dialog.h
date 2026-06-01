@@ -32,4 +32,11 @@ namespace eka2l1::drivers::ui {
 
     void show_yes_no_dialog(const std::u16string &text, const std::u16string &button1_text, const std::u16string &button2_text,
         yes_no_dialog_complete_callback complete_callback);
+
+    using fep_text_injection_callback = std::function<void(const std::u16string &)>;
+
+    /* Window-server fallback when FEP does not reach HUI (libretro). Android/Qt
+     * return false — HostBridgedImeFEP handles input via ehui_open_input_view. */
+    bool try_open_fep_text_cursor_input(const std::u16string &initial_text, int max_len,
+        fep_text_injection_callback inject_callback);
 }

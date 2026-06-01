@@ -46,4 +46,9 @@ namespace eka2l1::drivers::ui {
         yes_no_dialog_complete_callback complete_callback) {
         main_window_instance->question_dialog_open(text, button1_text, button2_text, complete_callback);
     }
+
+    bool try_open_fep_text_cursor_input(const std::u16string &, const int,
+                                          fep_text_injection_callback) {
+        return false;
+    }
 }

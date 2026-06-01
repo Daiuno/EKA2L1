@@ -26,6 +26,8 @@
 #include <services/window/window.h>
 #include <utils/sec.h>
 
+#include <system/epoc.h>
+
 #include <common/cvt.h>
 #include <common/log.h>
 
@@ -147,8 +149,6 @@ namespace eka2l1::epoc {
     }
 
     void window_group::set_text_cursor(service::ipc_context &context, ws_cmd &cmd) {
-        // Warn myself in the future!
-        LOG_WARN(SERVICE_WINDOW, "Set cursor text is mostly a stubbed now");
 
         ws_cmd_set_text_cursor *cmd_set = reinterpret_cast<decltype(cmd_set)>(cmd.data_ptr);
         auto canvas_base_to_set = reinterpret_cast<canvas_base *>(client->get_object(cmd_set->win));
@@ -160,6 +160,10 @@ namespace eka2l1::epoc {
         }
 
         canvas_base_to_set->cursor_pos = cmd_set->pos + canvas_base_to_set->pos;
+
+        LOG_TRACE(SERVICE_WINDOW,
+            "SetTextCursor (FEP/inline editor — host input via avkonfep → ehui_open_input_view)");
+
         context.complete(epoc::error_none);
     }
 
@@ -297,6 +301,12 @@ namespace eka2l1::epoc {
         }
 
         case EWsWinOpSetTextCursor: {
+            set_text_cursor(ctx, cmd);
+            break;
+        }
+
+        case EWsWinOpSetTextCursorClipped: {
+            // Same payload as SetTextCursor; used when FEP activates inline editing.
             set_text_cursor(ctx, cmd);
             break;
         }

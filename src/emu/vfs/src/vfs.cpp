@@ -702,11 +702,20 @@ namespace eka2l1 {
 
             std::u16string vert_path_no_root = vert_path_copy.substr(root.size());
 
-            if (!common::is_system_case_insensitive()) {
-                vert_path_no_root = common::lowercase_ucs2_string(vert_path_no_root);
+            if (common::is_system_case_insensitive()) {
+                return eka2l1::add_path(map_path, vert_path_no_root);
             }
 
-            return eka2l1::add_path(map_path, vert_path_no_root);
+            const std::string base = common::ucs2_to_utf8(map_path);
+            std::string relative = common::ucs2_to_utf8(vert_path_no_root);
+            relative = eka2l1::transform_separators<char>(relative, false, eka2l1::get_separator);
+
+            const std::string resolved = common::resolve_host_path_ci(base, relative);
+            if (resolved.empty()) {
+                return std::nullopt;
+            }
+
+            return common::utf8_to_ucs2(resolved);
         }
 
     public:

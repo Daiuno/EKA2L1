@@ -551,6 +551,121 @@ namespace eka2l1::common {
         return eka2l1::add_path(folder_path, resolved_name);
     }
 
+    static std::string lowercase_path_components(std::string path) {
+        path = eka2l1::transform_separators<char>(path, false, eka2l1::get_separator);
+
+        std::string result;
+        std::size_t pos = 0;
+
+        while (pos <= path.size()) {
+            const std::size_t next = path.find(eka2l1::get_separator(false), pos);
+            const std::size_t end = (next == std::string::npos) ? path.size() : next;
+            const std::string component = path.substr(pos, end - pos);
+
+            if (!component.empty() && component != ".") {
+                if (!result.empty()) {
+                    result.push_back(eka2l1::get_separator(false));
+                }
+
+                result += common::lowercase_string(component);
+            }
+
+            if (next == std::string::npos) {
+                break;
+            }
+
+            pos = next + 1;
+        }
+
+        return result;
+    }
+
+    std::string resolve_host_path_ci(const std::string &base, std::string relative) {
+        if (base.empty()) {
+            return {};
+        }
+
+        std::string current = eka2l1::add_path(base, "");
+
+        if (relative.empty()) {
+            return current;
+        }
+
+        relative = eka2l1::transform_separators<char>(relative, false, eka2l1::get_separator);
+
+        while (!relative.empty() && eka2l1::is_separator(relative.front())) {
+            relative.erase(0, 1);
+        }
+
+        if (relative.empty()) {
+            return current;
+        }
+
+        if (!is_platform_case_sensitive()) {
+            return eka2l1::add_path(current, relative);
+        }
+
+        std::size_t pos = 0;
+
+        while (pos < relative.size()) {
+            const std::size_t comp_start = pos;
+            std::size_t next = relative.find_first_of("/\\", pos);
+
+            if (next == std::string::npos) {
+                next = relative.size();
+            }
+
+            const std::string component = relative.substr(pos, next - pos);
+            pos = next;
+
+            while (pos < relative.size() && eka2l1::is_separator(relative[pos])) {
+                pos++;
+            }
+
+            if (component.empty() || component == ".") {
+                continue;
+            }
+
+            if (component == "..") {
+                continue;
+            }
+
+            const std::string folder = eka2l1::add_path(current, "");
+            const std::string direct = eka2l1::add_path(current, component);
+            const bool has_more = (pos < relative.size());
+
+            if (exists(direct)) {
+                if (!has_more || is_dir(direct)) {
+                    current = direct;
+                    continue;
+                }
+            }
+
+            const std::string dir_name = find_case_sensitive_file_name(folder, component, FILE_DIRECTORY);
+            if (!dir_name.empty()) {
+                const std::string resolved_dir = eka2l1::add_path(current, dir_name);
+                if (is_dir(resolved_dir)) {
+                    current = resolved_dir;
+                    continue;
+                }
+            }
+
+            if (!has_more) {
+                const std::string file_name = find_case_sensitive_file_name(folder, component, FILE_REGULAR);
+                if (!file_name.empty()) {
+                    return eka2l1::add_path(current, file_name);
+                }
+
+                return eka2l1::add_path(current, lowercase_string(component));
+            }
+
+            const std::string tail = relative.substr(comp_start);
+            return eka2l1::add_path(current, lowercase_path_components(tail));
+        }
+
+        return current;
+    }
+
     int resize(const std::string &path, const std::uint64_t size) {
 #if EKA2L1_PLATFORM(WIN32)
 #if EKA2L1_PLATFORM(UWP)

@@ -50,4 +50,9 @@ namespace eka2l1::drivers::ui {
 
         launcher_instance->close_input_view();
     }
+
+    bool try_open_fep_text_cursor_input(const std::u16string &, const int,
+                                          fep_text_injection_callback) {
+        return false;
+    }
 }

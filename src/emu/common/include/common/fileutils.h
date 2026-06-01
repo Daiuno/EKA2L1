@@ -211,4 +211,19 @@ namespace eka2l1::common {
      */
     std::string resolve_file_stem_extension_ci(const std::string &folder_path, const std::string &stem,
         const std::string &extension);
+
+    /**
+     * @brief Resolve a host path under `base` using case-insensitive component lookup.
+     *
+     * Walks each path segment on case-sensitive platforms: tries the requested name,
+     * then scans the parent directory for a case-insensitive match (preserving on-disk
+     * spelling for Unicode/CJK names). Existing parents are resolved first; any trailing
+     * segments that do not yet exist are appended lowercased so Symbian write paths stay
+     * compatible with legacy EKA2L1 behaviour.
+     *
+     * On case-insensitive platforms (Windows) this is a direct join.
+     *
+     * @return Resolved host path, or empty if `base` is empty.
+     */
+    std::string resolve_host_path_ci(const std::string &base, std::string relative);
 }
