@@ -631,7 +631,8 @@ namespace eka2l1::drivers {
 
         auto obj = make_shader_module(this);
         if (!obj->create(this, data, data_size, mod_type, compile_log)) {
-            LOG_ERROR(DRIVER_GRAPHICS, "Fail to create shader module!");
+            LOG_ERROR(DRIVER_GRAPHICS, "Fail to create shader module! {}",
+                compile_log ? *compile_log : "");
             *store = 0;
 
             finish(cmd.status_, -1);

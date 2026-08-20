@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace eka2l1::libretro {
@@ -70,12 +71,20 @@ void ensure_screen_texture_inline(core_state &st, epoc::screen *scr) {
         return;
     }
 
-    // Never hold kern->lock() across redraw(): OS-thread WServ work may need
-    // the kernel mutex while blocked in sync GL (create_bitmap), and the main
-    // thread must keep pumping the GL queue during retro_run.
+    // OS-thread WServ holds screen_mutex while blocked in sync create_bitmap.
+    // Blocking on that mutex without pumping deadlocks the waiter. Pump until
+    // the lock is free, then redraw (create_bitmap inlines on this thread).
+    while (!scr->screen_mutex.try_lock()) {
+        if (pump_all_pending_graphics(st) == 0) {
+            std::this_thread::yield();
+        }
+    }
+
     {
-        const std::lock_guard<std::mutex> guard(scr->screen_mutex);
-        scr->redraw(st.graphics_driver.get());
+        const std::lock_guard<std::mutex> guard(scr->screen_mutex, std::adopt_lock);
+        if (!scr->screen_texture) {
+            scr->redraw(st.graphics_driver.get());
+        }
     }
 
     static bool logged = false;

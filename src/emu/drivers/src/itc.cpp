@@ -32,7 +32,6 @@
 #include <vector>
 
 #if defined(EKA2L1_LIBRETRO)
-#include <chrono>
 #include <common/log.h>
 #include <drivers/graphics/backend/ogl/graphics_ogl.h>
 #include <mutex>
@@ -41,13 +40,11 @@ namespace {
     using namespace eka2l1;
     using namespace eka2l1::drivers;
 
-    // Timed-out sync slots use -2 so the main thread can skip late queue work safely.
+    // Abandoned slots use -2 so a late main-thread pump can skip the command
+    // after shutdown abort. Do not use a short wait: discarding create_bitmap
+    // returns handle 0 and guests (e.g. Angry Birds) USER-panic.
     constexpr int kLibretroSyncPending = -100;
     constexpr int kLibretroSyncAbandoned = -2;
-
-    // ~2 frames at 60 Hz: long enough for one retro_run pump, short enough that
-    // the host UI never feels frozen when the main thread misses a pump cycle.
-    constexpr auto kLibretroSyncGlWait = std::chrono::milliseconds(34);
 
     // Sync ITC embeds pointers to waiter stack memory in queued commands. Pin
     // every pointer into this slot so the main thread can pump safely later.
@@ -88,6 +85,8 @@ namespace {
         return nullptr;
     }
 
+    // Opcodes whose outputs/payloads are pinned into the sync slot.
+    // The name is historical; wait is now until complete or abort, not 34ms.
     bool libretro_sync_allows_short_timeout(const std::uint32_t opcode) {
         switch (opcode) {
         case graphics_driver_create_bitmap:
@@ -372,43 +371,37 @@ namespace eka2l1::drivers {
 
         drv->submit_command_list(cmd_list);
 
-        bool timed_out = false;
-
-        {
-            std::unique_lock<std::mutex> ulock(drv->mut_);
-            const auto wait_for_completion = [&]() {
-                return slot->status != kLibretroSyncPending || drv->aborted();
-            };
-
-            if (libretro_sync_allows_short_timeout(cmd.opcode_)) {
-                if (!drv->cond_.wait_for(ulock, kLibretroSyncGlWait, wait_for_completion)) {
-                    timed_out = true;
+        // Main thread owns the GLES context. Never cond-wait for our own pump:
+        // drain leftovers, then fail fast if the command was skipped.
+        if (ogl_graphics_driver::libretro_gl_is_immediate_submit()) {
+            if (auto *ogl = dynamic_cast<ogl_graphics_driver *>(drv)) {
+                while (slot->status == kLibretroSyncPending && !drv->aborted()) {
+                    if (ogl->pump_pending_commands() == 0) {
+                        break;
+                    }
                 }
-            } else {
-                drv->cond_.wait(ulock, wait_for_completion);
+            }
+
+            if (slot->status == kLibretroSyncPending && !drv->aborted()) {
+                LOG_ERROR(DRIVER_GRAPHICS,
+                    "[libretro] sync GL still pending after main-thread submit opcode={} ({})",
+                    cmd.opcode_, sync_gl_opcode_name(cmd.opcode_));
+                slot->abandoned = true;
+                slot->status = kLibretroSyncAbandoned;
+                return -1;
             }
         }
 
-        if (timed_out) {
+        {
+            std::unique_lock<std::mutex> ulock(drv->mut_);
+            drv->cond_.wait(ulock, [&]() {
+                return slot->status != kLibretroSyncPending || drv->aborted();
+            });
+        }
+
+        if (drv->aborted() && slot->status == kLibretroSyncPending) {
             slot->abandoned = true;
-
-            std::size_t discarded = 0;
-            if (auto *ogl = dynamic_cast<ogl_graphics_driver *>(drv)) {
-                discarded = ogl->discard_pending_commands_with_status(&slot->status);
-            }
-
             slot->status = kLibretroSyncAbandoned;
-
-            LOG_WARN(DRIVER_GRAPHICS,
-                "[libretro] sync GL timeout (~{}ms) opcode={} ({}) thread=0x{:x} discarded={} — skipping wait",
-                static_cast<int>(kLibretroSyncGlWait.count()), cmd.opcode_,
-                sync_gl_opcode_name(cmd.opcode_), current_thread_hash(), discarded);
-
-            if (discarded == 0) {
-                LOG_WARN(DRIVER_GRAPHICS,
-                    "[libretro] sync GL timeout: command already popped by main thread — pump will skip via slot pool");
-            }
-
             return -1;
         }
 

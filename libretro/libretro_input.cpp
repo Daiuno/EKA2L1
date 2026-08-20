@@ -388,7 +388,7 @@ void poll_input() {
     auto &st = state();
 
     // OS-thread sync create_bitmap waits on the main thread to pump; drain
-    // here so navigation during poll_input does not hit the 34ms timeout storm.
+    // here so WServ work queued during poll_input completes in this frame.
     if (st.gl_ready && st.graphics_driver) {
         pump_all_pending_graphics(st);
     }

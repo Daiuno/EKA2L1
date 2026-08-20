@@ -206,7 +206,8 @@ namespace eka2l1::drivers {
         shader = glCreateShader(((type == shader_module_type::vertex) ? GL_VERTEX_SHADER :
             ((type == shader_module_type::fragment) ? GL_FRAGMENT_SHADER : GL_GEOMETRY_SHADER)));
 
-        glShaderSource(shader, 1, &data, nullptr);
+        const GLint gl_size = static_cast<GLint>(size);
+        glShaderSource(shader, 1, &data, &gl_size);
         glCompileShader(shader);
 
         int success;
@@ -222,19 +223,16 @@ namespace eka2l1::drivers {
 
         if (!success) {
             if (!compile_log) {
-                std::string error_log(log_length, '\0');
+                std::string error_log(static_cast<std::size_t>(log_length), '\0');
                 glGetShaderInfoLog(shader, log_length, nullptr, error_log.data());
-
-                LOG_ERROR(DRIVER_GRAPHICS, "Error while compiling shader: {}, abort", error_log);
+                LOG_ERROR(DRIVER_GRAPHICS, "Error while compiling shader: {}", error_log);
+            } else {
+                LOG_ERROR(DRIVER_GRAPHICS, "Error while compiling shader: {}", *compile_log);
             }
 
             glDeleteShader(shader);
             shader = 0;
 
-            return false;
-        }
-
-        if (!success) {
             return false;
         }
 

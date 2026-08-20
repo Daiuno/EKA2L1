@@ -1854,18 +1854,8 @@ namespace eka2l1::drivers {
         g_libretro_immediate_gl_submit = enable;
     }
 
-    static bool command_list_has_sync_waiter(const command_list &list) {
-        if (!list.base_ || list.size_ == 0) {
-            return false;
-        }
-
-        for (std::size_t i = 0; i < list.size_; ++i) {
-            if (list.base_[i].status_ != nullptr) {
-                return true;
-            }
-        }
-
-        return false;
+    bool ogl_graphics_driver::libretro_gl_is_immediate_submit() {
+        return g_libretro_immediate_gl_submit;
     }
 #endif
 
@@ -1879,12 +1869,13 @@ namespace eka2l1::drivers {
         }
 
 #if defined(EKA2L1_LIBRETRO)
-        // Sync ITC commands (status_ != nullptr) must always queue for the main
-        // thread even while immediate_submit is enabled during retro_run/poll_input.
-        // Otherwise the OS thread inline-dispatches GL without skip guards or a
-        // current context, which races with main-thread pump and causes UAF/null deref.
-        const bool sync_waiter = command_list_has_sync_waiter(list);
-        if (g_libretro_immediate_gl_submit && !sync_waiter) {
+        // g_libretro_immediate_gl_submit is thread_local: only the libretro
+        // main thread sets it during retro_run. The OS thread always queues.
+        // Sync ITC (create_bitmap, shaders, …) must also run inline on that
+        // main thread — otherwise send_sync_command waits on cond_ for a pump
+        // that cannot happen on the same thread, hits the old 34ms timeout,
+        // and returns handle 0 (WServ panic / guest USER 0).
+        if (g_libretro_immediate_gl_submit) {
             for (std::size_t i = 0; i < list.size_; i++) {
                 if (libretro_sync_command_should_skip(list.base_[i])) {
                     continue;

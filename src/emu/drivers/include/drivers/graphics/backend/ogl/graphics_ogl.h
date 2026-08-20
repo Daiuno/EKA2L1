@@ -231,6 +231,7 @@ namespace eka2l1::drivers {
 #if defined(EKA2L1_LIBRETRO)
         /** When true, submit_command_list runs on the calling thread (libretro main). */
         static void libretro_gl_set_immediate_submit(bool enable);
+        static bool libretro_gl_is_immediate_submit();
 
         /** Blit a screen bitmap's offscreen FBO into the libretro HW framebuffer. */
         bool blit_screen_bitmap_to_swapchain(drivers::handle bitmap_h, int dst_w, int dst_h);
