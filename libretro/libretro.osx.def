@@ -42,6 +42,7 @@ _retro_eka2l1_set_input_dialog_callback
 _retro_eka2l1_set_question_dialog_callback
 _retro_eka2l1_submit_input
 _retro_eka2l1_submit_question_response
+_retro_eka2l1_shutdown_engine
 _eka2l1_free_ipc_msg
 _eka2l1_free_process
 _eka2l1_free_server

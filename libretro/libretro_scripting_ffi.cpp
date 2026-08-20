@@ -14,7 +14,15 @@
 
 namespace eka2l1::libretro {
 
+namespace {
+void *g_ffi_lib_handle = nullptr;
+}
+
 void prepare_scripting_ffi() {
+    if (g_ffi_lib_handle) {
+        return;
+    }
+
     std::string libpath;
     const std::string dir = get_module_dir();
     if (!dir.empty()) {
@@ -44,11 +52,21 @@ void prepare_scripting_ffi() {
     if (!handle) {
         EKA2L1_LR_LOG(RETRO_LOG_ERROR, "[eka2l1-lr] Lua FFI: dlopen(RTLD_GLOBAL) failed: %s\n",
             dlerror() ? dlerror() : "unknown");
+        return;
     }
 
+    g_ffi_lib_handle = handle;
     setenv("EKA2L1_FFI_LIBRARY", libpath.c_str(), 1);
     EKA2L1_LR_LOG(RETRO_LOG_WARN,
         "[eka2l1-lr] Lua FFI host library: %s\n", libpath.c_str());
+}
+
+void release_scripting_ffi() {
+    if (!g_ffi_lib_handle) {
+        return;
+    }
+    dlclose(g_ffi_lib_handle);
+    g_ffi_lib_handle = nullptr;
 }
 
 } // namespace eka2l1::libretro
@@ -58,6 +76,7 @@ void prepare_scripting_ffi() {
 namespace eka2l1::libretro {
 
 void prepare_scripting_ffi() {}
+void release_scripting_ffi() {}
 
 } // namespace eka2l1::libretro
 

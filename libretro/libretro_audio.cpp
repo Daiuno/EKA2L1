@@ -887,24 +887,42 @@ libretro_audio_driver::libretro_audio_driver(std::uint32_t initial_master_volume
 
 libretro_audio_driver::~libretro_audio_driver() {
     quiesce_for_shutdown();
-    if (audio_thread_.joinable()
-        && !audio_thread_detached_.load(std::memory_order_acquire)) {
-        audio_thread_.join();
-    }
+    (void)join_audio_thread(2000);
     BAE_DriverDeactivated(this);
     std::lock_guard<std::mutex> guard(g_eng.lock);
     g_eng.streams.clear();
     g_eng.pending.clear();
 }
 
+bool libretro_audio_driver::join_audio_thread(const int timeout_ms) {
+    if (!audio_thread_.joinable()
+        || audio_thread_detached_.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now()
+        + std::chrono::milliseconds(timeout_ms);
+    while (!audio_exited_.load(std::memory_order_acquire)
+        && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+
+    if (audio_exited_.load(std::memory_order_acquire)) {
+        audio_thread_.join();
+        return true;
+    }
+
+    audio_thread_.detach();
+    audio_thread_detached_.store(true, std::memory_order_release);
+    mark_engine_teardown_cooldown();
+    EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+        "[eka2l1-lr-audio] audio thread did not exit in time — detaching as last resort");
+    return false;
+}
+
 void libretro_audio_driver::force_detach_for_shutdown() {
     quiesce_for_shutdown();
-    if (audio_thread_.joinable()
-        && !audio_thread_detached_.load(std::memory_order_acquire)) {
-        audio_thread_.detach();
-        audio_thread_detached_.store(true, std::memory_order_release);
-        EKA2L1_LR_LOG(RETRO_LOG_WARN, "[eka2l1-lr-audio] audio thread force-detached");
-    }
+    (void)join_audio_thread(500);
 }
 
 void libretro_audio_driver::quiesce_for_shutdown() {
@@ -1063,6 +1081,8 @@ void libretro_audio_driver::audio_thread_main() {
         next_wake += period;
         std::this_thread::sleep_until(next_wake);
     }
+
+    audio_exited_.store(true, std::memory_order_release);
 }
 
 void shutdown_libretro_audio_globals() {

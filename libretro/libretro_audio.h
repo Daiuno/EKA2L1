@@ -41,16 +41,18 @@ public:
 
     // Stop pull callbacks before the Symbian OS thread is joined.
     void quiesce_for_shutdown();
-    // Detach the audio thread without waiting (guest crash / forced teardown).
+    // Join the audio thread; detach only if it does not exit in time.
     void force_detach_for_shutdown();
 
 private:
     void audio_thread_main();
     void run_audio_chunk(std::size_t frames);
+    bool join_audio_thread(int timeout_ms);
 
     std::thread       audio_thread_;
     std::atomic<bool> audio_running_{false};
     std::atomic<bool> audio_thread_detached_{false};
+    std::atomic<bool> audio_exited_{false};
 };
 
 // Drop module-global mixer state after the audio driver is gone.
@@ -59,10 +61,10 @@ void shutdown_libretro_audio_globals();
 // Discard queued PCM/carry when emulation is paused or torn down.
 void flush_libretro_audio_buffers();
 
-// Stop audio pulls and detach stream callbacks before joining the OS thread.
+// Stop audio pulls, then join the dedicated audio thread (detach last resort).
 void quiesce_libretro_audio_for_shutdown();
 
-// Quiesce and detach the dedicated audio thread (no join wait).
+// Join the dedicated audio thread; detach only on timeout.
 void force_detach_libretro_audio_thread();
 
 } // namespace eka2l1::libretro

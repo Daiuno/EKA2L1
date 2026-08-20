@@ -15,10 +15,13 @@
  *   `retro_load_game` first to query apps:
  *
  *   - Before each extension call the core checks whether the engine is up.
- *   - If not, it performs a lightweight temporary boot (stage one + stage two,
- *     no GL context required), runs your request, then tears the session back
- *     down when the call returns — unless `retro_load_game` is already active
- *     or `retro_eka2l1_launch_app` succeeded (those keep the engine alive).
+ *   - If not, it performs a lightweight boot (stage one, and stage two when
+ *     needed). Management calls skip OS/audio threads (no GL required).
+ *   - The management session stays up across consecutive `retro_eka2l1_*`
+ *     calls so the frontend can `dlopen` once and reuse it. Tear it down with
+ *     `retro_eka2l1_shutdown_engine()`, `retro_deinit()`, or `retro_load_game`
+ *     (which resets before a real game session). Guest RAM is not kept after
+ *     `retro_unload_game`.
  *
  *   Prerequisites (pick one):
  *     1. `retro_set_environment` + `retro_init`  (fills save/system dirs), or
@@ -78,7 +81,7 @@ extern "C" {
  * `retro_eka2l1_extension_version()` and bail out if it doesn't recognise the
  * returned integer.
  */
-#define RETRO_EKA2L1_EXTENSION_VERSION 14
+#define RETRO_EKA2L1_EXTENSION_VERSION 15
 
 LIBRETRO_EKA2L1_API unsigned retro_eka2l1_extension_version(void);
 
@@ -427,6 +430,13 @@ LIBRETRO_EKA2L1_API void retro_eka2l1_submit_question_response(int value);
  * for the underlying EKA2L1 engine. Useful for "About" screens.
  */
 LIBRETRO_EKA2L1_API const char *retro_eka2l1_get_engine_version(void);
+
+/* Drops a management-only engine session (no OS/audio threads). No-op while
+ * `retro_load_game` owns the session — use `retro_unload_game` / `retro_deinit`
+ * in that case. Frontends that cache the dylib should call this before loading
+ * a different core, so guest ROM/heap from the firmware UI are released.
+ */
+LIBRETRO_EKA2L1_API void retro_eka2l1_shutdown_engine(void);
 
 #ifdef __cplusplus
 }

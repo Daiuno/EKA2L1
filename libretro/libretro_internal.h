@@ -98,8 +98,9 @@ struct core_state {
     std::uint32_t fb_width  = 640;
     std::uint32_t fb_height = 480;
 
-    // Temporary engine session owned by retro_eka2l1_* when the frontend has
-    // not called retro_load_game yet. Refcount allows nested extension calls.
+    // Engine session owned by retro_eka2l1_* when the frontend has not called
+    // retro_load_game yet. Lives across management calls until shutdown_engine
+    // / retro_deinit / retro_load_game. Refcount tracks in-flight extension calls.
     bool extension_session_owned = false;
     int  extension_session_refs  = 0;
 

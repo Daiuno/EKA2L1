@@ -23,6 +23,8 @@
 #include <drivers/audio/libretro_stream_notify.h>
 
 #include <common/thread.h>
+#include <vfs/vfs.h>
+#include <kernel/kernel.h>
 #include <system/epoc.h>
 
 #include <atomic>
@@ -104,6 +106,15 @@ void os_thread_main(core_state *st) {
             service_push_feed_drains();
         }
 
+        // Guest idle: kernel already blocked on idle_event inside loop().
+        // Sleep a bit extra so retro_run can pump GL; do not vsync-cap busy work.
+        const bool guest_idle = st->symsys && st->symsys->get_kernel_system()
+            && st->symsys->get_kernel_system()->crr_thread() == nullptr;
+        if (guest_idle) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+
         if (st->jit_cpu_backend) {
             if ((++g_os.loop_counter % 16U) == 0U) {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
@@ -141,7 +152,7 @@ bool release_os_thread(const os_thread_release_mode mode) {
 
     if (mode == os_thread_release_mode::cooperative) {
         constexpr auto kPollInterval = std::chrono::milliseconds(4);
-        constexpr auto kMaxWait      = std::chrono::milliseconds(250);
+        constexpr auto kMaxWait      = std::chrono::milliseconds(2000);
         const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
 
         while (!g_os.exited.load(std::memory_order_acquire)) {
@@ -154,8 +165,16 @@ bool release_os_thread(const os_thread_release_mode mode) {
 
             std::this_thread::sleep_for(kPollInterval);
         }
-    } else if (!g_os.exited.load(std::memory_order_acquire)) {
-        prepare_graphics_shutdown_for_os_join(st);
+    } else {
+        constexpr auto kPollInterval = std::chrono::milliseconds(4);
+        constexpr auto kMaxWait      = std::chrono::milliseconds(500);
+        const auto deadline = std::chrono::steady_clock::now() + kMaxWait;
+        while (!g_os.exited.load(std::memory_order_acquire)
+            && std::chrono::steady_clock::now() < deadline) {
+            prepare_graphics_shutdown_for_os_join(st);
+            engine_request_exit_if_started(st);
+            std::this_thread::sleep_for(kPollInterval);
+        }
     }
 
     bool detached = false;
@@ -170,13 +189,8 @@ bool release_os_thread(const os_thread_release_mode mode) {
     } else if (g_os.thread.joinable()) {
         g_os.thread.detach();
         detached = true;
-        if (mode == os_thread_release_mode::cooperative) {
-            EKA2L1_LR_LOG(RETRO_LOG_WARN,
-                "[eka2l1-lr] Symbian OS thread did not exit within 250ms — detaching\n");
-        } else {
-            EKA2L1_LR_LOG(RETRO_LOG_WARN,
-                "[eka2l1-lr] Symbian OS thread force-detached immediately\n");
-        }
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] Symbian OS thread did not exit in time — detaching as last resort\n");
     }
 
     g_os.started.store(false, std::memory_order_release);

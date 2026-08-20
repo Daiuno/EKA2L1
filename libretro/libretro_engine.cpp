@@ -678,10 +678,10 @@ void force_immediate_worker_teardown(core_state &st) {
         }
         prepare_graphics_shutdown_for_os_join(st);
     }
+    // Join workers after abort; detach only if join times out (last resort).
+    stop_os_thread();
     force_detach_libretro_audio_thread();
-    force_release_os_thread_immediate();
     engine_drop_runtime_workers(st);
-    mark_engine_teardown_cooldown();
 }
 
 } // namespace
@@ -810,6 +810,7 @@ void engine_shutdown_game_session(core_state &st) {
     shutdown_libretro_audio_globals();
     reset_os_thread_state();
     reset_extension_config_storage();
+    release_scripting_ffi();
     eka2l1::log::shutdown_log();
 
     st.system_dir.clear();
@@ -876,6 +877,8 @@ bool extension_ensure_engine(core_state &st, const std::uint32_t need) {
 
     st.extension_session_owned = true;
     ++st.extension_session_refs;
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] management engine session started (persists until shutdown)\n");
 
     if (want_two && !engine_stage_two(st, /*extension_only=*/true)) {
         engine_teardown_extension_session(st);
@@ -893,21 +896,42 @@ void extension_release_engine(core_state &st) {
         --st.extension_session_refs;
     }
 
-    if (!st.extension_session_owned) {
-        return;
-    }
-
-    if (st.extension_session_refs > 0) {
-        return;
-    }
-
-    // A real game session took over — do not tear down underneath it.
+    // A real game session took over — management no longer owns the engine.
     if (st.game_loaded) {
         st.extension_session_owned = false;
         return;
     }
 
-    engine_teardown_extension_session(st);
+    // Keep the management session across retro_eka2l1_* calls. Tear down via
+    // retro_eka2l1_shutdown_engine / retro_deinit / retro_load_game reset.
+}
+
+void extension_shutdown_idle_engine() {
+    auto &st = state();
+    if (st.game_loaded) {
+        return;
+    }
+
+    if (!st.symsys && !st.stage_one_started && !os_thread_is_running()) {
+        return;
+    }
+
+    const std::string system_dir = st.system_dir;
+    const std::string save_dir = st.save_dir;
+
+    engine_prepare_shutdown_threads(st);
+    {
+        std::lock_guard<std::mutex> guard(st.lock);
+        if (st.game_loaded) {
+            return;
+        }
+        engine_shutdown_game_session(st);
+        st.system_dir = system_dir;
+        st.save_dir = save_dir;
+    }
+
+    EKA2L1_LR_LOG(RETRO_LOG_INFO,
+        "[eka2l1-lr] management engine session shut down\n");
 }
 
 namespace {

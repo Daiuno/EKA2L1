@@ -21,10 +21,12 @@ bool engine_stage_one(core_state &st, bool allow_empty_devices = false);
 
 // Publish LuaJIT FFI symbols before any compat scripts load (iOS libretro).
 void prepare_scripting_ffi();
+// Drop the extra RTLD_GLOBAL self-dlopen taken by prepare_scripting_ffi().
+void release_scripting_ffi();
 
 // Stage two: mount Z:, package registries, optional runtime threads.
 // When `extension_only` is true (ManicEmu management APIs), skip audio/OS
-// threads so dylib_close can unload the framework for RetroArch.
+// threads. The session stays up across extension calls until shutdown.
 bool engine_stage_two(core_state &st, bool extension_only = false);
 
 // Tear down an extension-owned session (not used when game_loaded is true).
@@ -59,9 +61,12 @@ enum extension_engine_need : std::uint32_t {
 // Ensures the engine is up to the requested stage. Returns false on failure.
 bool extension_ensure_engine(core_state &st, std::uint32_t need);
 
-// Decrements the extension-session refcount; tears down if we own the session
-// and no game is loaded.
+// Decrements the extension-session refcount. Does not tear the management
+// session down — that happens on retro_deinit / shutdown_engine / load_game.
 void extension_release_engine(core_state &st);
+
+// Tear down a management-only session. No-op when a game session is loaded.
+void extension_shutdown_idle_engine();
 
 // Launch an installed app when retro_load_game already owns the session.
 // Does not take core_state::lock (safe from retro_run on the main thread).

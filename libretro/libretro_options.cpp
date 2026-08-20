@@ -64,6 +64,8 @@ void apply_options_to_runtime(core_state &st) {
     if (st.config) {
         st.config->nearest_neighbor_filtering = o.nearest_neighbour;
         st.config->device = static_cast<std::uint32_t>(o.device_index);
+        // Kernel idle_event.wait() when no guest thread is runnable.
+        st.config->cpu_load_save = true;
 
         const auto sync_opt = sync_option_from_int(o.screen_buffer_sync);
         st.config->screen_buffer_sync = sync_opt;
