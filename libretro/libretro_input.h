@@ -11,8 +11,9 @@ struct core_state;
 // overlay (joypad layout / button labels).
 void set_input_descriptors();
 
-// Pumped once per `retro_run`. Polls RetroPad + RETRO_DEVICE_POINTER and
-// injects Symbian key/touch events into WServ (same paths as Android).
+// Pumped once per `retro_run`. Polls RetroPad + RetroKeyboard +
+// RETRO_DEVICE_POINTER and injects Symbian key/touch events into WServ
+// (same paths as Android).
 void poll_input();
 
 // Log WServ readiness after stage_two completes.

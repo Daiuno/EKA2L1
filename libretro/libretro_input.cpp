@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// RetroPad / RETRO_DEVICE_POINTER <-> Symbian input bridge.
+// RetroPad + RetroKeyboard + RETRO_DEVICE_POINTER <-> Symbian input bridge.
 //
 // Android EKA2L1 injects host keys via `key_raw` + Symbian std_scan_code values
 // (see Keycode.java) and touch via `input_event_type::touch` (see thread.cpp
 // touch_screen). We mirror both paths instead of Qt's `key` + keycode.inc
 // mapping, which rejects unmapped codes in make_key_event().
+//
+// Joypad and keyboard are polled every frame and OR-merged per scancode so a
+// pad button and its overlapping digit (L1/* , L2/2, …) can be held together.
 
 #include "libretro_input.h"
 #include "libretro_internal.h"
@@ -25,48 +28,105 @@ namespace eka2l1::libretro {
 
 namespace {
 
-struct binding {
-    unsigned retro_id;
+constexpr std::uint32_t SC_UP     = epoc::std_key_up_arrow;
+constexpr std::uint32_t SC_DOWN   = epoc::std_key_down_arrow;
+constexpr std::uint32_t SC_LEFT   = epoc::std_key_left_arrow;
+constexpr std::uint32_t SC_RIGHT  = epoc::std_key_right_arrow;
+constexpr std::uint32_t SC_FIRE   = epoc::std_key_device_3;       // centre / Fire
+constexpr std::uint32_t SC_GREEN  = epoc::std_key_application_0;  // call
+constexpr std::uint32_t SC_RED    = epoc::std_key_application_1;  // end-call
+constexpr std::uint32_t SC_MENU   = epoc::std_key_menu;
+constexpr std::uint32_t SC_SOFT_L = epoc::std_key_device_0;
+constexpr std::uint32_t SC_SOFT_R = epoc::std_key_device_1;
+constexpr std::uint32_t SC_STAR   = static_cast<std::uint32_t>('*');
+constexpr std::uint32_t SC_HASH   = epoc::std_key_hash;
+constexpr std::uint32_t SC_0      = static_cast<std::uint32_t>('0');
+constexpr std::uint32_t SC_1      = static_cast<std::uint32_t>('1');
+constexpr std::uint32_t SC_2      = static_cast<std::uint32_t>('2');
+constexpr std::uint32_t SC_3      = static_cast<std::uint32_t>('3');
+constexpr std::uint32_t SC_4      = static_cast<std::uint32_t>('4');
+constexpr std::uint32_t SC_5      = static_cast<std::uint32_t>('5');
+constexpr std::uint32_t SC_6      = static_cast<std::uint32_t>('6');
+constexpr std::uint32_t SC_7      = static_cast<std::uint32_t>('7');
+constexpr std::uint32_t SC_8      = static_cast<std::uint32_t>('8');
+constexpr std::uint32_t SC_9      = static_cast<std::uint32_t>('9');
+
+struct source_map {
+    unsigned device;
+    unsigned id;
+    std::uint32_t scancode;
+};
+
+// RetroPad and RetroKeyboard both feed the same scancodes. Overlaps (L1/* ,
+// R1/#, L2/2, R2/8, L3/4, R3/6) are OR-merged in poll_mapped_keys().
+constexpr source_map k_sources[] = {
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_UP,     SC_UP},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_DOWN,   SC_DOWN},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_LEFT,   SC_LEFT},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_RIGHT,  SC_RIGHT},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_START,  SC_GREEN},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_SELECT, SC_RED},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_A,      SC_FIRE},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_B,      SC_MENU},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_X,      SC_SOFT_L},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_Y,      SC_SOFT_R},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L,      SC_STAR},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_R,      SC_HASH},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L2,     SC_2},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_R2,     SC_8},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L3,     SC_4},
+    {RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_R3,     SC_6},
+
+    {RETRO_DEVICE_KEYBOARD, RETROK_0, SC_0},
+    {RETRO_DEVICE_KEYBOARD, RETROK_1, SC_1},
+    {RETRO_DEVICE_KEYBOARD, RETROK_2, SC_2},
+    {RETRO_DEVICE_KEYBOARD, RETROK_3, SC_3},
+    {RETRO_DEVICE_KEYBOARD, RETROK_4, SC_4},
+    {RETRO_DEVICE_KEYBOARD, RETROK_5, SC_5},
+    {RETRO_DEVICE_KEYBOARD, RETROK_6, SC_6},
+    {RETRO_DEVICE_KEYBOARD, RETROK_7, SC_7},
+    {RETRO_DEVICE_KEYBOARD, RETROK_8, SC_8},
+    {RETRO_DEVICE_KEYBOARD, RETROK_9, SC_9},
+    {RETRO_DEVICE_KEYBOARD, RETROK_ASTERISK, SC_STAR},
+    {RETRO_DEVICE_KEYBOARD, RETROK_HASH,     SC_HASH},
+    // Numpad aliases so a hardware keypad still hits 0-9 / *.
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP0, SC_0},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP1, SC_1},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP2, SC_2},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP3, SC_3},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP4, SC_4},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP5, SC_5},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP6, SC_6},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP7, SC_7},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP8, SC_8},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP9, SC_9},
+    {RETRO_DEVICE_KEYBOARD, RETROK_KP_MULTIPLY, SC_STAR},
+};
+
+struct tracked_key {
     std::uint32_t scancode;
     bool last = false;
 };
 
-// Matches Android Keycode.java / VirtualKeyboard.java (press_key → key_raw).
-constexpr std::uint32_t SC_UP       = epoc::std_key_up_arrow;
-constexpr std::uint32_t SC_DOWN     = epoc::std_key_down_arrow;
-constexpr std::uint32_t SC_LEFT     = epoc::std_key_left_arrow;
-constexpr std::uint32_t SC_RIGHT    = epoc::std_key_right_arrow;
-constexpr std::uint32_t SC_FIRE     = epoc::std_key_device_3;   // centre / select
-constexpr std::uint32_t SC_CANCEL   = epoc::std_key_backspace;  // end-call / clear
-constexpr std::uint32_t SC_SOFT_L   = epoc::std_key_device_0;
-constexpr std::uint32_t SC_SOFT_R   = epoc::std_key_device_1;
-constexpr std::uint32_t SC_MENU     = epoc::std_key_menu;
-constexpr std::uint32_t SC_OFF      = epoc::std_key_off;        // system / back
-constexpr std::uint32_t SC_STAR     = static_cast<std::uint32_t>('*');
-constexpr std::uint32_t SC_HASH     = epoc::std_key_hash;
-constexpr std::uint32_t SC_1        = static_cast<std::uint32_t>('1');
-constexpr std::uint32_t SC_3        = static_cast<std::uint32_t>('3');
+constexpr std::size_t kTrackedCount = 22;
 
-std::array<binding, 12> bindings = {{
-    {RETRO_DEVICE_ID_JOYPAD_UP,     SC_UP},
-    {RETRO_DEVICE_ID_JOYPAD_DOWN,   SC_DOWN},
-    {RETRO_DEVICE_ID_JOYPAD_LEFT,   SC_LEFT},
-    {RETRO_DEVICE_ID_JOYPAD_RIGHT,  SC_RIGHT},
-    {RETRO_DEVICE_ID_JOYPAD_A,      SC_FIRE},
-    {RETRO_DEVICE_ID_JOYPAD_B,      SC_CANCEL},
-    {RETRO_DEVICE_ID_JOYPAD_X,      SC_SOFT_L},
-    {RETRO_DEVICE_ID_JOYPAD_Y,      SC_SOFT_R},
-    {RETRO_DEVICE_ID_JOYPAD_START,  SC_MENU},
-    {RETRO_DEVICE_ID_JOYPAD_SELECT, SC_OFF},
-    {RETRO_DEVICE_ID_JOYPAD_L,      SC_STAR},
-    {RETRO_DEVICE_ID_JOYPAD_R,      SC_HASH},
+std::array<tracked_key, kTrackedCount> g_tracked{{
+    {SC_UP}, {SC_DOWN}, {SC_LEFT}, {SC_RIGHT},
+    {SC_GREEN}, {SC_RED}, {SC_FIRE}, {SC_MENU}, {SC_SOFT_L}, {SC_SOFT_R},
+    {SC_STAR}, {SC_HASH},
+    {SC_0}, {SC_1}, {SC_2}, {SC_3}, {SC_4},
+    {SC_5}, {SC_6}, {SC_7}, {SC_8}, {SC_9},
 }};
-
-binding l2_binding{RETRO_DEVICE_ID_JOYPAD_L2, SC_1};
-binding r2_binding{RETRO_DEVICE_ID_JOYPAD_R2, SC_3};
 
 std::atomic<bool> logged_first_key{false};
 std::atomic<bool> logged_first_touch{false};
+
+void reset_key_state() {
+    for (auto &k : g_tracked) {
+        k.last = false;
+    }
+    logged_first_key.store(false, std::memory_order_relaxed);
+}
 
 constexpr unsigned kMaxPointers = 16;
 
@@ -117,19 +177,39 @@ void queue_scancode(window_server *winserv, const std::uint32_t scancode,
     }
 }
 
-void dispatch_edge(binding &b, window_server *winserv) {
+int tracked_index(const std::uint32_t scancode) {
+    for (std::size_t i = 0; i < g_tracked.size(); ++i) {
+        if (g_tracked[i].scancode == scancode) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+void poll_mapped_keys(window_server *winserv) {
     if (!input_state_cb || !winserv) {
         return;
     }
 
-    const bool now = input_state_cb(0, RETRO_DEVICE_JOYPAD, 0, b.retro_id) != 0;
-    if (now == b.last) {
-        return;
+    std::array<bool, kTrackedCount> now{};
+    for (const auto &src : k_sources) {
+        if (input_state_cb(0, src.device, 0, src.id) == 0) {
+            continue;
+        }
+        const int idx = tracked_index(src.scancode);
+        if (idx >= 0) {
+            now[static_cast<std::size_t>(idx)] = true;
+        }
     }
 
-    b.last = now;
-    queue_scancode(winserv, b.scancode,
-        now ? drivers::key_state::pressed : drivers::key_state::released);
+    for (std::size_t i = 0; i < g_tracked.size(); ++i) {
+        if (now[i] == g_tracked[i].last) {
+            continue;
+        }
+        g_tracked[i].last = now[i];
+        queue_scancode(winserv, g_tracked[i].scancode,
+            now[i] ? drivers::key_state::pressed : drivers::key_state::released);
+    }
 }
 
 int pointer_to_pixel(const int16_t coord, const unsigned dimension) {
@@ -251,20 +331,34 @@ void set_input_descriptors() {
     }
 
     static const retro_input_descriptor desc[] = {
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_UP,     "D-Pad Up"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_DOWN,   "D-Pad Down"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_LEFT,   "D-Pad Left"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_RIGHT,  "D-Pad Right"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "Select / Centre"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "End-Call"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Green / Call"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Red / End-Call"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_A,      "Centre / Fire"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_B,      "Menu"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_X,      "Left Soft-Key"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_Y,      "Right Soft-Key"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_START,  "Menu"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "Back"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L,      "Keypad *"},
         {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R,      "Keypad #"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2,     "Keypad 1"},
-        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2,     "Keypad 3"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2,     "Keypad 2"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2,     "Keypad 8"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L3,     "Keypad 4"},
+        {0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R3,     "Keypad 6"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_0,        "Keypad 0"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_1,        "Keypad 1"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_2,        "Keypad 2"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_3,        "Keypad 3"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_4,        "Keypad 4"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_5,        "Keypad 5"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_6,        "Keypad 6"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_7,        "Keypad 7"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_8,        "Keypad 8"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_9,        "Keypad 9"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_ASTERISK, "Keypad *"},
+        {0, RETRO_DEVICE_KEYBOARD, 0, RETROK_HASH,     "Keypad #"},
         {0},
     };
     env_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void *)desc);
@@ -272,6 +366,7 @@ void set_input_descriptors() {
 
 void setup_input_bridge(core_state &st) {
     reset_pointer_state();
+    reset_key_state();
 
     auto *winserv = get_winserv(st);
     if (!winserv) {
@@ -281,7 +376,7 @@ void setup_input_bridge(core_state &st) {
     }
 
     EKA2L1_LR_LOG(RETRO_LOG_INFO,
-        "[eka2l1-lr] input bridge wired to WServ (joypad + pointer)\n");
+        "[eka2l1-lr] input bridge wired to WServ (joypad + keyboard + pointer)\n");
 }
 
 void poll_input() {
@@ -307,12 +402,7 @@ void poll_input() {
         return;
     }
 
-    for (auto &b : bindings) {
-        dispatch_edge(b, winserv);
-    }
-    dispatch_edge(l2_binding, winserv);
-    dispatch_edge(r2_binding, winserv);
-
+    poll_mapped_keys(winserv);
     poll_pointer_input(st, winserv);
 
     if (st.gl_ready && st.graphics_driver) {
