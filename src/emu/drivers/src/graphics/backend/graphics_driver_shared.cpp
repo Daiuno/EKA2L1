@@ -121,6 +121,12 @@ namespace eka2l1::drivers {
         texture->set_filter_minmag(false, drivers::filter_option::linear);
         texture->set_filter_minmag(true, drivers::filter_option::linear);
 
+        // GDR atlas is 8bpp R8. Default GLES A=1 would draw solid glyph boxes.
+        if (bpp == 8) {
+            texture->set_channel_swizzle({ channel_swizzle::red, channel_swizzle::red,
+                channel_swizzle::red, channel_swizzle::red });
+        }
+
         if (bpp == 12) {
             texture->set_channel_swizzle({ channel_swizzle::green, channel_swizzle::blue,
                 channel_swizzle::alpha, channel_swizzle::one });
@@ -262,25 +268,33 @@ namespace eka2l1::drivers {
         // uploads must keep their alpha channel. Callers pass symbian_bgrx_pixels
         // only for WServ/dispatch screen paths and 32 bpp FBS bitmap cache uploads.
         const void *upload_ptr = data;
+        std::size_t upload_ppl = pixels_per_line;
         std::vector<std::uint8_t> rgba_upload;
         if (symbian_bgrx_pixels && bmp->bpp == 32 && data_format == texture_format::rgba && data && dim.x > 0 && dim.y > 0) {
-            const std::size_t pixels =
-                static_cast<std::size_t>(dim.x) * static_cast<std::size_t>(dim.y);
-            const std::size_t need = pixels * 4U;
-            if (size >= need) {
-                rgba_upload.resize(need);
+            const std::size_t dst_stride_px = static_cast<std::size_t>(dim.x);
+            const std::size_t src_stride_px = pixels_per_line ? pixels_per_line : dst_stride_px;
+            const std::size_t src_need =
+                (src_stride_px * static_cast<std::size_t>(dim.y - 1) + dst_stride_px) * 4U;
+            if (size >= src_need) {
+                rgba_upload.resize(dst_stride_px * static_cast<std::size_t>(dim.y) * 4U);
                 const auto *src = static_cast<const std::uint8_t *>(data);
-                for (std::size_t i = 0; i < need; i += 4U) {
-                    rgba_upload[i + 0] = src[i + 2];
-                    rgba_upload[i + 1] = src[i + 1];
-                    rgba_upload[i + 2] = src[i + 0];
-                    rgba_upload[i + 3] = 255;
+                for (int y = 0; y < dim.y; ++y) {
+                    const std::uint8_t *src_row = src + static_cast<std::size_t>(y) * src_stride_px * 4U;
+                    std::uint8_t *dst_row = rgba_upload.data() + static_cast<std::size_t>(y) * dst_stride_px * 4U;
+                    for (int x = 0; x < dim.x; ++x) {
+                        const std::size_t i = static_cast<std::size_t>(x) * 4U;
+                        dst_row[i + 0] = src_row[i + 2];
+                        dst_row[i + 1] = src_row[i + 1];
+                        dst_row[i + 2] = src_row[i + 0];
+                        dst_row[i + 3] = 255;
+                    }
                 }
                 upload_ptr = rgba_upload.data();
+                upload_ppl = 0;
             }
         }
 
-        bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), pixels_per_line,
+        bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), upload_ppl,
             data_format, data_type, upload_ptr, 0, 4);
 #else
         bmp->tex->update_data(this, 0, eka2l1::vec3(offset.x, offset.y, 0), eka2l1::vec3(dim.x, dim.y, 0), pixels_per_line,

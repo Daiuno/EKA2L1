@@ -23,6 +23,7 @@
 #include <services/window/window.h>
 #include <system/epoc.h>
 
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <thread>
@@ -42,6 +43,53 @@ std::atomic<std::uint64_t>         g_present_callback_count{0};
 
 void on_screen_redraw(void * /*userdata*/, epoc::screen * /*scr*/, bool /*is_dsa*/) {
     g_present_callback_count.fetch_add(1, std::memory_order_relaxed);
+}
+
+// Integer WServ scale: vector fonts re-rasterize at this size. 2x is the
+// visual/fill-rate balance (N-Gage 240x320 → 480x640). Raise only if glyphs
+// still look like 240p bitmaps.
+int ui_integer_scale(const int width, const int height) {
+    if (width <= 0 || height <= 0) {
+        return 1;
+    }
+
+    int scale = 2;
+
+    while (scale > 1
+        && (width * scale > static_cast<int>(kMaxFbWidth)
+            || height * scale > static_cast<int>(kMaxFbHeight))) {
+        --scale;
+    }
+
+    return scale;
+}
+
+void apply_ui_output_scale(core_state &st, epoc::screen *scr, const bool publish_geometry) {
+    if (!scr) {
+        return;
+    }
+
+    const auto &mode = scr->current_mode();
+    const int scale = ui_integer_scale(mode.size.x, mode.size.y);
+    const std::uint32_t out_w = static_cast<std::uint32_t>(mode.size.x * scale);
+    const std::uint32_t out_h = static_cast<std::uint32_t>(mode.size.y * scale);
+
+    const bool size_changed = (st.fb_width != out_w) || (st.fb_height != out_h);
+    st.fb_width = out_w;
+    st.fb_height = out_h;
+
+    if (st.window) {
+        st.window->resize(st.fb_width, st.fb_height);
+    }
+
+    if (st.graphics_driver) {
+        const float scale_f = static_cast<float>(scale);
+        scr->set_native_scale_factor(st.graphics_driver.get(), scale_f, scale_f);
+    }
+
+    if (publish_geometry && size_changed) {
+        publish_video_geometry_to_frontend();
+    }
 }
 
 epoc::screen *get_display_screen(eka2l1::kernel_system *kern) {
@@ -166,11 +214,7 @@ void register_screen_present_callbacks(eka2l1::system *sys) {
 
         auto &mode = scr->current_mode();
         if (mode.size.x > 0 && mode.size.y > 0) {
-            st.fb_width  = static_cast<std::uint32_t>(mode.size.x);
-            st.fb_height = static_cast<std::uint32_t>(mode.size.y);
-            if (st.window) {
-                st.window->resize(st.fb_width, st.fb_height);
-            }
+            apply_ui_output_scale(st, scr, false);
         }
     }
 
@@ -190,15 +234,15 @@ void publish_video_geometry_to_frontend() {
     struct retro_game_geometry geom{};
     geom.base_width  = st.fb_width;
     geom.base_height = st.fb_height;
-    geom.max_width   = st.fb_width;
-    geom.max_height  = st.fb_height;
+    geom.max_width   = kMaxFbWidth;
+    geom.max_height  = kMaxFbHeight;
     geom.aspect_ratio =
         static_cast<float>(st.fb_width) / static_cast<float>(st.fb_height);
 
     if (env_cb(RETRO_ENVIRONMENT_SET_GEOMETRY, &geom)) {
         EKA2L1_LR_LOG(RETRO_LOG_INFO,
-            "[eka2l1-lr] SET_GEOMETRY %ux%u (base=max)\n",
-            st.fb_width, st.fb_height);
+            "[eka2l1-lr] SET_GEOMETRY %ux%u (max %ux%u)\n",
+            st.fb_width, st.fb_height, kMaxFbWidth, kMaxFbHeight);
     }
 }
 
@@ -225,6 +269,7 @@ void composite_screen_to_hw_fbo() {
         return;
     }
 
+    apply_ui_output_scale(st, scr, true);
     ensure_screen_texture_inline(st, scr);
 
     if (!scr->screen_texture) {
@@ -266,8 +311,6 @@ void composite_screen_to_hw_fbo() {
     builder.clear({0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
         eka2l1::drivers::draw_buffer_bit_color_buffer);
 
-    scr->set_native_scale_factor(st.graphics_driver.get(), 1.0f, 1.0f);
-
     eka2l1::rect src{{0, 0}, scr_size};
     eka2l1::rect dest{{0, 0}, swapchain_size};
 
@@ -298,8 +341,9 @@ void composite_screen_to_hw_fbo() {
     if (!logged) {
         logged = true;
         EKA2L1_LR_LOG(RETRO_LOG_INFO,
-            "[eka2l1-lr] composite: screen_texture draw_bitmap to HW FBO %ux%u (screen %dx%d)\n",
-            win_w, win_h, scr_size.x, scr_size.y);
+            "[eka2l1-lr] composite: screen_texture draw_bitmap to HW FBO %ux%u (screen %dx%d scale=%.2f)\n",
+            win_w, win_h, scr_size.x, scr_size.y,
+            static_cast<double>(scr->display_scale_factor));
     }
 }
 

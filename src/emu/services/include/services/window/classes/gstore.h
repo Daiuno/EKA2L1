@@ -114,6 +114,9 @@ namespace eka2l1::epoc {
 
         drivers::channel_swizzles swizz_;
         bool do_swizz_ = false;
+        // FBS 32bpp chunks are BGRX on libretro GLES. Must survive GDI replay;
+        // the immediate builder path already passes this into update_bitmap.
+        bool symbian_bgrx_ = false;
     };
 
     struct gdi_store_command_set_clip_rect_single_data {
@@ -126,6 +129,8 @@ namespace eka2l1::epoc {
     };
 
     static constexpr std::size_t MAX_COMMAND_STORE_DATA_SIZE = sizeof(gdi_store_command_draw_bitmap_data);
+    static_assert(sizeof(gdi_store_command_update_texture_data) <= MAX_COMMAND_STORE_DATA_SIZE,
+        "gdi_store_command_update_texture_data must fit in gdi_store_command::data_");
 
     struct gdi_store_command {
         gdi_store_command_opcode opcode_ = gdi_store_command_invalid;

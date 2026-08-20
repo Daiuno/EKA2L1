@@ -34,6 +34,11 @@ namespace drivers {
 
 namespace eka2l1::libretro {
 
+// HW FBO / SET_GEOMETRY upper bound. WServ UI scale uses the same cap so
+// FreeType can rasterize near phone resolution instead of native 240p.
+constexpr std::uint32_t kMaxFbWidth  = 1920;
+constexpr std::uint32_t kMaxFbHeight = 1920;
+
 // Forward declarations -----------------------------------------------------
 class libretro_emu_window;
 class libretro_audio_driver;

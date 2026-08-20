@@ -254,13 +254,10 @@ void poll_pointer_input(core_state &st, window_server *winserv) {
         return;
     }
 
-    // Libretro pointer coords are relative to the game image. Our HW path
-    // composites the Symbian screen 1:1 into the core framebuffer, so keep the
-    // host draw origin/scale aligned with Android's full-frame touch mapping.
+    // Libretro pointer coords are relative to the game image. Map them onto
+    // guest screen pixels (not the upscaled HW FBO) so WServ hit-testing
+    // stays in original coordinates regardless of UI scale.
     scr->absolute_pos = {0, 0};
-    if (st.graphics_driver) {
-        scr->set_native_scale_factor(st.graphics_driver.get(), 1.0f, 1.0f);
-    }
 
     unsigned touch_width = st.fb_width ? st.fb_width : 640u;
     unsigned touch_height = st.fb_height ? st.fb_height : 480u;

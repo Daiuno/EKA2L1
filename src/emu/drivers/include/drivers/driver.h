@@ -79,7 +79,8 @@ namespace eka2l1::drivers {
             }
 
             command *res = base_ + size_;
-            res->status_ = nullptr;
+            // Reused slots keep leftover data_[] (e.g. update_bitmap BGRX flag).
+            *res = command();
 
             size_++;
 

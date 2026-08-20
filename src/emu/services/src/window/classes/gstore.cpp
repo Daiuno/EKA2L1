@@ -504,7 +504,7 @@ namespace eka2l1::epoc {
         }
 
         builder_.update_bitmap(cmd.handle_, reinterpret_cast<const char*>(cmd.texture_data_), cmd.texture_size_,
-            eka2l1::vec2(0, 0), cmd.dim_, cmd.pixel_per_line_, false);
+            eka2l1::vec2(0, 0), cmd.dim_, cmd.pixel_per_line_, false, cmd.symbian_bgrx_);
 
         if (cmd.do_swizz_) {
             builder_.set_swizzle(cmd.handle_, cmd.swizz_[0], cmd.swizz_[1], cmd.swizz_[2], cmd.swizz_[3]);

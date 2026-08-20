@@ -382,8 +382,8 @@ RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info) {
     auto &st = state();
     info->geometry.base_width   = st.fb_width;
     info->geometry.base_height  = st.fb_height;
-    info->geometry.max_width    = st.fb_width ? st.fb_width : 640;
-    info->geometry.max_height   = st.fb_height ? st.fb_height : 480;
+    info->geometry.max_width    = kMaxFbWidth;
+    info->geometry.max_height   = kMaxFbHeight;
     info->geometry.aspect_ratio = (float)st.fb_width / st.fb_height;
     info->timing.fps            = 60.0;
     info->timing.sample_rate    = 44100.0;

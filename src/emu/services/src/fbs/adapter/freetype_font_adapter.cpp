@@ -21,6 +21,8 @@
 #include <common/log.h>
 
 #include <services/fbs/adapter/freetype_font_adapter.h>
+#include <algorithm>
+#include <cstring>
 #include <memory>
 
 #include <freetype/tttables.h>
@@ -281,7 +283,11 @@ namespace eka2l1::epoc::adapter {
 
         stbrp_init_target(&pack_state->atlas_context_, atlas_size.x, atlas_size.y, pack_state->atlas_node_.data(),
             static_cast<int>(pack_state->atlas_node_.size()));
-        std::memset(pack_state->atlas_base_, 0, atlas_size.x * atlas_size.y);
+        // Atlas is 32bpp RGBA (see get_atlas_bitmap_bits_per_pixel). Zeroing only
+        // width*height bytes left 3/4 of the texture uninitialized — linear samples
+        // at glyph edges pick up garbage and look like a broken font.
+        std::memset(pack_state->atlas_base_, 0,
+            static_cast<std::size_t>(atlas_size.x) * static_cast<std::size_t>(atlas_size.y) * 4U);
 
         return static_cast<std::int32_t>(pack_states_.add(pack_state));
     }
@@ -308,17 +314,23 @@ namespace eka2l1::epoc::adapter {
 
         for (auto i = 0; i < num_code; i++) {
             const char16_t char_code = unicode_point ? unicode_point[i] : static_cast<char16_t>(start_code + i);
-            auto err = FT_Load_Char(face, char_code, FT_LOAD_BITMAP_METRICS_ONLY);
+            auto err = FT_Load_Char(face, char_code,
+                FT_LOAD_BITMAP_METRICS_ONLY | FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL);
 
             if (err) {
                 LOG_WARN(SERVICE_FBS, "Failed to load character code 0x{:X} for face to get glyph atlas, error: {}",
                     static_cast<int>(char_code), FT_Error_String(err));
             }
 
+            // Outline fonts report bitmap.width=0 until rendered. Pack from 26.6
+            // metrics so CJK glyphs are not stuffed into a 10px slot and clipped.
+            const int metric_w = static_cast<int>(face->glyph->metrics.width >> 6);
+            const int metric_h = static_cast<int>(face->glyph->metrics.height >> 6);
+
             pack_rects[i].x = 0;
             pack_rects[i].y = 0;
-            pack_rects[i].w = face->glyph->bitmap.width + 10;
-            pack_rects[i].h = face->glyph->bitmap.rows + 10;
+            pack_rects[i].w = static_cast<stbrp_coord>(std::max(metric_w, 1) + 12);
+            pack_rects[i].h = static_cast<stbrp_coord>(std::max(metric_h, 1) + 12);
         }
 
         if (!stbrp_pack_rects(&pack_state_ptr->atlas_context_, pack_rects.data(), static_cast<int>(pack_rects.size()))) {
@@ -326,17 +338,18 @@ namespace eka2l1::epoc::adapter {
             return false;
         }
 
-        // Render and put bitmap to atlas
+        // Grayscale AA. LCD subpixel looks fringed once the atlas is scaled
+        // to a phone display (libretro HW FBO is not a 1:1 RGB stripe).
         for (auto i = 0; i < num_code; i++) {
             const char16_t char_code = unicode_point ? unicode_point[i] : static_cast<char16_t>(start_code + i);
-            auto err = FT_Load_Char(face, char_code, FT_LOAD_DEFAULT);
+            auto err = FT_Load_Char(face, char_code, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL);
 
             if (err) {
                 LOG_WARN(SERVICE_FBS, "Failed to load character code 0x{:X} for face to get glyph atlas, error: {}",
                     static_cast<int>(char_code), FT_Error_String(err));
             }
 
-            err = FT_Render_Glyph(face->glyph, FT_RENDER_MODE_LCD);
+            err = FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL);
             if (err) {
                 LOG_WARN(SERVICE_FBS, "Failed to render character code 0x{:X} for face to get glyph atlas, error: {}",
                 static_cast<int>(char_code), FT_Error_String(err));
@@ -348,37 +361,37 @@ namespace eka2l1::epoc::adapter {
             auto &rect = pack_rects[i];
             auto dest = pack_state_ptr->atlas_base_ + (rect.x + 5) * 4 + (rect.y + 5) * pack_state_ptr->atlas_size_.x * 4;
 
-            for (auto y = 0; y < bitmap.rows; y++) {
-                for (auto x = 0; x < bitmap.width / 3; x++) {
-                    auto average = static_cast<float>(bitmap.buffer[x * 3 + y * bitmap.pitch] +
-                        bitmap.buffer[x * 3 + y * bitmap.pitch + 1] +
-                        bitmap.buffer[x * 3 + y * bitmap.pitch + 2]) / 3.0f;
+            const int slot_w = std::max(static_cast<int>(rect.w) - 5, 0);
+            const int slot_h = std::max(static_cast<int>(rect.h) - 5, 0);
+            int copy_w = 0;
+            int copy_h = 0;
 
-                    eka2l1::vec4 color(bitmap.buffer[x * 3 + y * bitmap.pitch], bitmap.buffer[x * 3 + y * bitmap.pitch + 1],
-                       bitmap.buffer[x * 3 + y * bitmap.pitch +2], static_cast<std::uint8_t>(average));
+            if (bitmap.buffer && bitmap.pixel_mode == FT_PIXEL_MODE_GRAY && bitmap.pitch != 0) {
+                copy_w = std::min(static_cast<int>(bitmap.width), slot_w);
+                copy_h = std::min(static_cast<int>(bitmap.rows), slot_h);
 
-                    float max = (static_cast<float>(std::max({ color.x, color.y, color.z })) / 255.0f);
-                    int min = std::min({ color.x, color.y, color.z });
-
-                    color = color * max + eka2l1::vec4(color.x, color.y, color.z, min) * (1.0f - max);
-
-                    dest[x * 4 + y * pack_state_ptr->atlas_size_.x * 4 + 0] = color.x;
-                    dest[x * 4 + y * pack_state_ptr->atlas_size_.x * 4 + 1] = color.y;
-                    dest[x * 4 + y * pack_state_ptr->atlas_size_.x * 4 + 2] = color.z;
-                    dest[x * 4 + y * pack_state_ptr->atlas_size_.x * 4 + 3] = color.w;
-
+                for (auto y = 0; y < copy_h; y++) {
+                    const std::uint8_t *src_row = bitmap.buffer + y * bitmap.pitch;
+                    std::uint8_t *dest_row = dest + y * pack_state_ptr->atlas_size_.x * 4;
+                    for (auto x = 0; x < copy_w; x++) {
+                        const std::uint8_t coverage = src_row[x];
+                        dest_row[x * 4 + 0] = coverage;
+                        dest_row[x * 4 + 1] = coverage;
+                        dest_row[x * 4 + 2] = coverage;
+                        dest_row[x * 4 + 3] = coverage;
+                    }
                 }
             }
 
             info[i].x0 = rect.x + 5;
             info[i].y0 = rect.y + 5;
-            info[i].x1 = rect.x + 5 + bitmap.width / 3;
-            info[i].y1 = rect.y + 5 + bitmap.rows;
+            info[i].x1 = rect.x + 5 + copy_w;
+            info[i].y1 = rect.y + 5 + copy_h;
             info[i].xadv = ft_convention_to_float(glyph->metrics.horiAdvance);
             info[i].xoff = static_cast<float>(glyph->bitmap_left);
             info[i].yoff = static_cast<float>(-glyph->bitmap_top);
-            info[i].xoff2 = info[i].xoff + info[i].xadv;
-            info[i].yoff2 = info[i].yoff + static_cast<float>(bitmap.rows);
+            info[i].xoff2 = info[i].xoff + static_cast<float>(copy_w);
+            info[i].yoff2 = info[i].yoff + static_cast<float>(copy_h);
         }
 
         return true;

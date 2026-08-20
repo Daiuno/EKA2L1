@@ -192,6 +192,7 @@ namespace eka2l1::drivers {
         }
 
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         unbind(driver);
 
         if (!res) {
@@ -386,6 +387,7 @@ namespace eka2l1::drivers {
         }
 
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
         unbind(driver);
     }
 

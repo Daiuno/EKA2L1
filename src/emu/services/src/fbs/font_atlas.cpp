@@ -107,7 +107,9 @@ namespace eka2l1::epoc {
 
             upload_builder.update_bitmap(atlas_handle_, reinterpret_cast<const char *>(atlas_data_.get()),
                 width * width * adapter_->get_atlas_bitmap_bits_per_pixel() / 8, { 0, 0 }, { width, width });
-            upload_builder.set_texture_filter(atlas_handle_, false, drivers::filter_option::nearest);
+            // Linear keeps grayscale AA; nearest makes scaled UI look like a bitmap.
+            upload_builder.set_texture_filter(atlas_handle_, true, drivers::filter_option::linear);
+            upload_builder.set_texture_filter(atlas_handle_, false, drivers::filter_option::linear);
         }
 
         std::vector<int> to_rast;

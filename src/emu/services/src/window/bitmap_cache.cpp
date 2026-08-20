@@ -491,6 +491,7 @@ namespace eka2l1::epoc {
                 data.pixel_per_line_ = pixels_per_line;
                 data.dim_ = bmp->header_.size_pixels;
                 data.texture_size_ = raw_size;
+                data.symbian_bgrx_ = (upload_bpp == 32 && bmp->uid_ != epoc::NVG_BITMAP_UID_REV2);
             }
 
             hashes[idx] = hash;

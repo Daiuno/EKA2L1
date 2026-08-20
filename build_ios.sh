@@ -155,7 +155,8 @@ install_name_tool -id "@rpath/$FRAMEWORK_NAME/$TARGET_BINARY" "$FRAMEWORK_DIR/$T
 #   - compat/      (yaml device profiles)
 #   - patch/       (compiled Symbian DLL replacements)
 #   - scripts/     (Lua compat fixes from src/scripts/ + eka2l1 API from
-#                   src/emu/scripting/lua/eka2l1 when scripting is enabled)
+#                   src/emu/scripting/lua/eka2l1 when scripting is enabled;
+#                   documentation under eka2l1/topics/ is not bundled)
 #   - Assets/      (default GL shaders + MIDI banks)
 #
 # IMPORTANT: the data folder is named `Assets/` (capitalised, distinct from
@@ -192,6 +193,23 @@ elif ! find "$FRAMEWORK_DIR/patch" -iname "*.dll" -print -quit | grep -q .; then
 fi
 # Lua scripts: match the Android assets layout — eka2l1 API stdlib first, then
 # game-specific compat fixes. Compat scripts require('eka2l1.*') modules.
+#
+# Runtime loads only scripts/*.lua at the folder root (manager.cpp) plus
+# require('eka2l1.*') modules (*.lua under scripts/eka2l1/, including ipc/).
+# topics/ is LDoc/GDB/IDA documentation (markdown + PNG screenshots) and is
+# never imported by the engine — omit it so the framework does not ship
+# developer screenshots. Do not strip Assets/ (GL shaders + MIDI banks),
+# compat/, or patch/.
+strip_non_runtime_script_docs() {
+    local scripts_root="$1"
+    [ -d "$scripts_root" ] || return 0
+    rm -rf "$scripts_root/eka2l1/topics"
+    find "$scripts_root" \( \
+        -iname '*.png' -o -iname '*.jpg' -o -iname '*.jpeg' -o \
+        -iname '*.gif' -o -iname '*.webp' -o -iname '*.bmp' \
+    \) -delete
+}
+
 if [ "$SCRIPTING_CMAKE" = "ON" ]; then
     EKA2L1_LUA_SRC="src/emu/scripting/lua/eka2l1"
     rm -rf "$FRAMEWORK_DIR/scripts"
@@ -204,13 +222,16 @@ if [ "$SCRIPTING_CMAKE" = "ON" ]; then
     # scripts/eka2l1/ would nest scripts/eka2l1/eka2l1/ on macOS.
     if [ -d "$EKA2L1_LUA_SRC" ]; then
         rm -rf "$FRAMEWORK_DIR/scripts/eka2l1"
-        cp -R "$EKA2L1_LUA_SRC" "$FRAMEWORK_DIR/scripts/"
+        mkdir -p "$FRAMEWORK_DIR/scripts/eka2l1"
+        # Copy stdlib lua (and ipc/) but not topics/ documentation.
+        rsync -a --exclude 'topics/' "$EKA2L1_LUA_SRC/" "$FRAMEWORK_DIR/scripts/eka2l1/"
     fi
 fi
 if [ -d "src/scripts" ] && [ -n "$(ls -A "src/scripts" 2>/dev/null)" ]; then
     mkdir -p "$FRAMEWORK_DIR/scripts"
     cp -R "src/scripts/." "$FRAMEWORK_DIR/scripts/"
 fi
+strip_non_runtime_script_docs "$FRAMEWORK_DIR/scripts"
 
 cat > "$FRAMEWORK_DIR/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>

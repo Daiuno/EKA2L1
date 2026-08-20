@@ -24,6 +24,7 @@
 #include <common/buffer.h>
 #include <common/log.h>
 
+#include <cstring>
 #include <fstream>
 #include <sstream>
 
@@ -206,7 +207,16 @@ namespace eka2l1::drivers {
         shader = glCreateShader(((type == shader_module_type::vertex) ? GL_VERTEX_SHADER :
             ((type == shader_module_type::fragment) ? GL_FRAGMENT_SHADER : GL_GEOMETRY_SHADER)));
 
-        const GLint gl_size = static_cast<GLint>(size);
+        // Prefer an explicit length so a heap pin without a trailing NUL is
+        // still valid. Clip at the first NUL so a size that includes padding
+        // (or strlen+1) does not feed garbage into the compiler — that used
+        // to be the nullptr-length / strlen behaviour.
+        GLint gl_size = static_cast<GLint>(size);
+        if (data && size > 0) {
+            if (const void *nul = std::memchr(data, 0, size)) {
+                gl_size = static_cast<GLint>(static_cast<const char *>(nul) - data);
+            }
+        }
         glShaderSource(shader, 1, &data, &gl_size);
         glCompileShader(shader);
 
