@@ -1,0 +1,70 @@
+# DESCRIPTION: GitLab CI/CD for libRetro (NOT FOR GitLab-proper)
+# EKA2L1 is a first-party libretro core. iOS needs a FFmpeg prebuild and the
+# goommonitor patch target; those steps come from build_ios.sh.
+
+.core-defs:
+  variables:
+    GIT_SUBMODULE_STRATEGY: recursive
+    CORENAME: eka2l1
+    EXTRA_PATH: lib
+    BASE_CORE_ARGS: -DLIBRETRO=ON -DLIBRETRO_ENABLE_SCRIPTING=ON -DLIBRETRO_IOS_ENABLE_LUAJIT_JIT=ON -DEKA2L1_BUILD_TOOLS=OFF -DEKA2L1_BUILD_TESTS=OFF -DEKA2L1_ENABLE_SCRIPTING_ABILITY=ON -DEKA2L1_ENABLE_LOG=ON
+    CORE_ARGS: ${BASE_CORE_ARGS}
+    IOS_MINVER: "13.0"
+    MINVER: "13.0"
+
+include:
+  - project: 'libretro-infrastructure/ci-templates'
+    file: '/ios-cmake.yml'
+  - project: 'libretro-infrastructure/ci-templates'
+    file: '/tvos-cmake.yml'
+
+stages:
+  - build-prepare
+  - build-shared
+
+# Official ios-cmake steps, plus FFmpeg (build_ios.sh step 1) and goommonitor
+# (build_ios.sh step 3.5). before_script/script replace the template so both
+# extras run in the same shell as cmake.
+libretro-build-ios-arm64:
+  extends:
+    - .libretro-ios-cmake-arm64
+    - .core-defs
+  variables:
+    CORE_ARGS: ${BASE_CORE_ARGS} -DCMAKE_TOOLCHAIN_FILE=cmake/Toolchains/ios.cmake
+    IOS_MINVER: "13.0"
+  before_script:
+    - set -x
+    - export NUMPROC=$(($(nproc)/5))
+    - git submodule update --init --recursive --depth 1 libretro/libretro-common || git submodule update --init --recursive libretro/libretro-common
+    - bash libretro/build_ffmpeg_ios.sh "$(pwd)/$BUILD_DIR"
+  script:
+    - ${CMAKE} $CMAKE_COMMON_ARGS $CORE_ARGS "$CMAKE_SOURCE_ROOT" -B$BUILD_DIR
+    - ${CMAKE} --build $BUILD_DIR --target ${CORENAME}_libretro --config RelWithDebInfo --verbose -- -j $NUMPROC
+    - ${CMAKE} --build $BUILD_DIR --target goommonitor --config RelWithDebInfo --verbose -- -j $NUMPROC
+    - mv $BUILD_DIR/$EXTRA_PATH/$LIBNAME $LIBNAME
+    - dsymutil $LIBNAME -o ${LIBNAME}.dSYM
+    - strip -S $LIBNAME
+    - zip -r ${LIBNAME}.dSYM.zip ${LIBNAME}.dSYM
+
+# ios.cmake only knows iPhoneOS / simulator. tvOS uses the template sysroot.
+libretro-build-tvos-arm64:
+  extends:
+    - .libretro-tvos-cmake-arm64
+    - .core-defs
+  variables:
+    CORE_ARGS: ${BASE_CORE_ARGS}
+    MINVER: "13.0"
+    BUILD_DIR: build/tvos-arm64
+  before_script:
+    - set -x
+    - export NUMPROC=$(($(nproc)/5))
+    - git submodule update --init --recursive --depth 1 libretro/libretro-common || git submodule update --init --recursive libretro/libretro-common
+    - FFMPEG_SDK=appletvos FFMPEG_MIN=13.0 bash libretro/build_ffmpeg_ios.sh "$(pwd)/$BUILD_DIR"
+  script:
+    - ${CMAKE} $CMAKE_COMMON_ARGS $CORE_ARGS "$CMAKE_SOURCE_ROOT" -B$BUILD_DIR
+    - ${CMAKE} --build $BUILD_DIR --target ${CORENAME}_libretro --config RelWithDebInfo --verbose -- -j $NUMPROC
+    - ${CMAKE} --build $BUILD_DIR --target goommonitor --config RelWithDebInfo --verbose -- -j $NUMPROC
+    - mv $BUILD_DIR/$EXTRA_PATH/$LIBNAME $LIBNAME
+    - dsymutil $LIBNAME -o ${LIBNAME}.dSYM
+    - strip -S $LIBNAME
+    - zip -r ${LIBNAME}.dSYM.zip ${LIBNAME}.dSYM

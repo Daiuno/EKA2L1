@@ -20,7 +20,7 @@
 #   FFMPEG_VERSION              FFmpeg tag (default: n5.1.4 — must match
 #                               src/external/ffmpeg/include, libavcodec 59)
 #   FFMPEG_ARCH                 iOS arch (default: arm64)
-#   FFMPEG_SDK                  iphoneos | iphonesimulator (default: iphoneos)
+#   FFMPEG_SDK                  iphoneos | iphonesimulator | appletvos (default: iphoneos)
 #   FFMPEG_MIN                  minimum iOS deployment (default: 13.0)
 #   FFMPEG_JOBS                 parallel make jobs (default: sysctl hw.ncpu)
 #   EKA2L1_FFMPEG_FORCE_REBUILD set to 1 to ignore cache and rebuild
@@ -55,6 +55,7 @@ REQUIRED_LIBS=(libavcodec.a libavformat.a libavutil.a libswresample.a libswscale
 CONFIG_REV="3"
 
 STAMP_FILE="${OUT_LIB_DIR}/.ffmpeg_config_rev"
+STAMP_VALUE="${CONFIG_REV} ${FFMPEG_SDK} ${FFMPEG_ARCH} ${FFMPEG_MIN} ${FFMPEG_VERSION}"
 
 # ---------------------------------------------------------------------------
 # Short-circuit: the libs already exist and match CONFIG_REV.
@@ -70,7 +71,7 @@ for l in "${REQUIRED_LIBS[@]}"; do
 done
 
 stamp_ok=0
-if [[ -f "${STAMP_FILE}" ]] && [[ "$(cat "${STAMP_FILE}")" == "${CONFIG_REV}" ]]; then
+if [[ -f "${STAMP_FILE}" ]] && [[ "$(cat "${STAMP_FILE}")" == "${STAMP_VALUE}" ]]; then
     stamp_ok=1
 fi
 
@@ -88,7 +89,7 @@ if [[ $force_rebuild -eq 1 ]]; then
     echo "[eka2l1-ffmpeg] EKA2L1_FFMPEG_FORCE_REBUILD=1 — rebuilding FFmpeg"
     cleanup_ffmpeg_build_tree
 elif [[ $missing -eq 0 ]] && [[ $stamp_ok -eq 1 ]]; then
-    echo "[eka2l1-ffmpeg] All iOS libraries already present in ${OUT_LIB_DIR} (config rev ${CONFIG_REV})"
+    echo "[eka2l1-ffmpeg] Libraries already present in ${OUT_LIB_DIR} (${STAMP_VALUE})"
     exit 0
 elif [[ $missing -eq 0 ]] && [[ $stamp_ok -eq 0 ]]; then
     echo "[eka2l1-ffmpeg] Decoder config changed (rev ${CONFIG_REV}) — rebuilding FFmpeg"
@@ -118,6 +119,8 @@ RANLIB_BIN="$(xcrun --sdk "${FFMPEG_SDK}" --find ranlib)"
 MIN_FLAG="-miphoneos-version-min=${FFMPEG_MIN}"
 if [[ "${FFMPEG_SDK}" == "iphonesimulator" ]]; then
     MIN_FLAG="-mios-simulator-version-min=${FFMPEG_MIN}"
+elif [[ "${FFMPEG_SDK}" == "appletvos" ]]; then
+    MIN_FLAG="-mappletvos-version-min=${FFMPEG_MIN}"
 fi
 
 case "${FFMPEG_ARCH}" in
@@ -242,7 +245,7 @@ for l in "${REQUIRED_LIBS[@]}"; do
     cp -f "${src}" "${OUT_LIB_DIR}/${l}"
 done
 
-echo "${CONFIG_REV}" > "${STAMP_FILE}"
+echo "${STAMP_VALUE}" > "${STAMP_FILE}"
 
 echo "[eka2l1-ffmpeg] Done. Artefacts:"
 ls -la "${OUT_LIB_DIR}"
