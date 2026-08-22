@@ -105,5 +105,5 @@
 	url = https://github.com/freetype/freetype
 [submodule "libretro/libretro-common"]
 	path = libretro/libretro-common
-	url = https://github.com/Daiuno/libretro-common.git
+	url = https://github.com/libretro/libretro-common.git
 	branch = master
