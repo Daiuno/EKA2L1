@@ -59,6 +59,8 @@ if(APPLE AND IOS)
         "-framework OpenGLES"
         "-framework UIKit"
         "-framework CoreGraphics"
+        "-framework IOKit"
+        "-framework CoreFoundation"
     )
 endif()
 

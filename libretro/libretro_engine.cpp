@@ -158,6 +158,48 @@ void engine_clear_teardown_cooldown() {
     g_teardown_cooldown_until_ns.store(0, std::memory_order_release);
 }
 
+// Complete kernel startup after a management bootstrap that had no firmware yet.
+// install_rom_ex / get_devices keep symsys without startup(); get_games needs kern_.
+bool engine_finish_stage_one_startup(core_state &st) {
+    if (!st.symsys || !st.config) {
+        return false;
+    }
+    if (st.stage_one_started) {
+        return true;
+    }
+
+    eka2l1::device_manager *dvc = st.symsys->get_device_manager();
+    if (!dvc || dvc->total() == 0) {
+        return false;
+    }
+
+    st.symsys->startup();
+    st.stage_one_started = true;
+
+    st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
+        if (st.gl_ready && st.graphics_driver) {
+            register_screen_present_callbacks(the_sys);
+        }
+    });
+
+    auto &cfg = *st.config;
+    if (!st.symsys->set_device(cfg.device)) {
+        EKA2L1_LR_LOG(RETRO_LOG_WARN,
+            "[eka2l1-lr] device index %u out of range, using 0\n", cfg.device);
+        cfg.device = 0;
+        st.symsys->set_device(0);
+    }
+
+    const std::string data_root = cfg.storage;
+    st.symsys->mount(::drive_c, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/c/"), ::io_attrib_internal);
+    st.symsys->mount(::drive_d, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/d/"), ::io_attrib_internal);
+    st.symsys->mount(::drive_e, ::drive_media::physical,
+        eka2l1::add_path(data_root, "drives/e/"), ::io_attrib_removeable);
+    return true;
+}
+
 bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
     if (engine_reload_in_cooldown()) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
@@ -204,7 +246,10 @@ bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
             "[eka2l1-lr] Dynarmic requested but frontend did not report JIT support; using dyncom\n");
     }
-    const bool use_jit_backend = options().cpu_backend == 1 && can_query_jit && jit_capable;
+    // Management APIs (get_devices / install_*) share this bootstrap but never
+    // attach StikDebug. Do not honor eka2l1_cpu_backend=dynarmic here.
+    const bool use_jit_backend = !allow_empty_devices && options().cpu_backend == 1 &&
+        can_query_jit && jit_capable;
     st.jit_cpu_backend = use_jit_backend;
     cfg.cpu_backend = use_jit_backend ? "dynarmic" : "dyncom";
     if (env_cb) {
@@ -260,30 +305,7 @@ bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
         return true;
     }
 
-    st.symsys->startup();
-    st.stage_one_started = true;
-
-    st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
-        if (st.gl_ready && st.graphics_driver) {
-            register_screen_present_callbacks(the_sys);
-        }
-    });
-
-    if (!st.symsys->set_device(cfg.device)) {
-        EKA2L1_LR_LOG(RETRO_LOG_WARN,
-            "[eka2l1-lr] device index %u out of range, using 0\n", cfg.device);
-        cfg.device = 0;
-        st.symsys->set_device(0);
-    }
-
-    st.symsys->mount(::drive_c, ::drive_media::physical,
-        eka2l1::add_path(data_root, "drives/c/"), ::io_attrib_internal);
-    st.symsys->mount(::drive_d, ::drive_media::physical,
-        eka2l1::add_path(data_root, "drives/d/"), ::io_attrib_internal);
-    st.symsys->mount(::drive_e, ::drive_media::physical,
-        eka2l1::add_path(data_root, "drives/e/"), ::io_attrib_removeable);
-
-    return true;
+    return engine_finish_stage_one_startup(st);
 }
 
 namespace {
@@ -492,6 +514,12 @@ bool engine_start_runtime_threads(core_state &st) {
 
 bool engine_stage_two(core_state &st, const bool extension_only) {
     if (!st.symsys) {
+        return false;
+    }
+
+    if (!st.stage_one_started && !engine_finish_stage_one_startup(st)) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] stage two: kernel not started (install firmware first)\n");
         return false;
     }
 
@@ -854,8 +882,14 @@ bool extension_ensure_engine(core_state &st, const std::uint32_t need) {
         return false;
     }
 
-    // Engine already up.
+    // Engine already up. A prior install_rom / get_devices may have left
+    // symsys without startup(); finish that before stage two touches kern_.
     if (st.symsys) {
+        if (!st.stage_one_started && (want_two || want_one)) {
+            if (!engine_finish_stage_one_startup(st) && want_two) {
+                return false;
+            }
+        }
         if (!want_two || st.stage_two_done) {
             return true;
         }

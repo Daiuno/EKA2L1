@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace eka2l1::libretro {
@@ -254,17 +255,20 @@ void poll_pointer_input(core_state &st, window_server *winserv) {
         return;
     }
 
-    // Libretro pointer coords are relative to the game image. Map them onto
-    // guest screen pixels (not the upscaled HW FBO) so WServ hit-testing
-    // stays in original coordinates regardless of UI scale.
+    // Pointer is relative to the presented image (the scaled HW FBO).
+    // WServ then does (pos - absolute_pos) / logic_scale_factor to get
+    // guest pixels — same pairing Android uses. Mapping onto mode.size
+    // here would apply the scale twice and shift every tap toward (0,0).
     scr->absolute_pos = {0, 0};
 
     unsigned touch_width = st.fb_width ? st.fb_width : 640u;
     unsigned touch_height = st.fb_height ? st.fb_height : 480u;
     const auto &mode = scr->current_mode();
     if (mode.size.x > 0 && mode.size.y > 0) {
-        touch_width = static_cast<unsigned>(mode.size.x);
-        touch_height = static_cast<unsigned>(mode.size.y);
+        const float sx = (scr->logic_scale_factor_x > 0.0f) ? scr->logic_scale_factor_x : 1.0f;
+        const float sy = (scr->logic_scale_factor_y > 0.0f) ? scr->logic_scale_factor_y : 1.0f;
+        touch_width = static_cast<unsigned>(std::lround(static_cast<float>(mode.size.x) * sx));
+        touch_height = static_cast<unsigned>(std::lround(static_cast<float>(mode.size.y) * sy));
     }
 
     const unsigned active_count = std::min(
