@@ -12,7 +12,13 @@ endif ()
 # Many of our code are optimized to utilize offsetof.
 # But it complains a lot with non-POD type, that's not what we want, so disable the warn flag.
 if (CMAKE_CXX_COMPILER_ID MATCHES "Clang|AppleClang|GNU")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14" CACHE STRING "Minimum OS X version to target for deployment" FORCE)
+    # macOS and iOS keep the historical 10.14 floor. tvOS has no 10.14 and the
+    # CI job asks for 13.0; leaving 10.14 makes libc++ reject the platform.
+    if(CMAKE_SYSTEM_NAME STREQUAL "tvOS" OR TVOS)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum tvOS version to target for deployment" FORCE)
+    else()
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "10.14" CACHE STRING "Minimum OS X version to target for deployment" FORCE)
+    endif()
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-invalid-offsetof")
 endif ()
 

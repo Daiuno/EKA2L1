@@ -15,6 +15,7 @@
 // never self-deadlock waiting on the queue.
 
 #include "libretro_host.h"
+#include "libretro_input.h"
 #include "libretro_engine.h"
 #include "libretro_internal.h"
 #include "libretro_audio.h"
@@ -98,6 +99,7 @@ void os_thread_main(core_state *st) {
             break;
         }
 
+        dispatch_pending_input(*st);
         st->symsys->loop();
 
         // MMF more_buffer must run on this thread — never from the audio thread

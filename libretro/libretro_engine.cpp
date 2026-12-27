@@ -164,7 +164,7 @@ bool engine_finish_stage_one_startup(core_state &st) {
     if (!st.symsys || !st.config) {
         return false;
     }
-    if (st.stage_one_started) {
+    if (st.stage_one_started && st.symsys->get_dispatcher()) {
         return true;
     }
 
@@ -173,21 +173,27 @@ bool engine_finish_stage_one_startup(core_state &st) {
         return false;
     }
 
-    st.symsys->startup();
-    st.stage_one_started = true;
-
-    st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
-        if (st.gl_ready && st.graphics_driver) {
-            register_screen_present_callbacks(the_sys);
-        }
-    });
+    if (!st.stage_one_started) {
+        st.symsys->startup();
+        st.stage_one_started = true;
+        st.symsys->add_system_reset_callback([&st](eka2l1::system *the_sys) {
+            if (st.gl_ready && st.graphics_driver) {
+                register_screen_present_callbacks(the_sys);
+            }
+        });
+    }
 
     auto &cfg = *st.config;
-    if (!st.symsys->set_device(cfg.device)) {
+    if (cfg.device >= dvc->total()) {
         EKA2L1_LR_LOG(RETRO_LOG_WARN,
             "[eka2l1-lr] device index %u out of range, using 0\n", cfg.device);
         cfg.device = 0;
-        st.symsys->set_device(0);
+    }
+    // reset() selects the profile before loading its ROM and creating the dispatcher.
+    if (!st.symsys->set_device(cfg.device)) {
+        EKA2L1_LR_LOG(RETRO_LOG_ERROR,
+            "[eka2l1-lr] failed to load firmware for device %u\n", cfg.device);
+        return false;
     }
 
     const std::string data_root = cfg.storage;
@@ -305,7 +311,8 @@ bool engine_stage_one(core_state &st, const bool allow_empty_devices) {
         return true;
     }
 
-    return engine_finish_stage_one_startup(st);
+    // Keep firmware management available so a broken installation can be repaired.
+    return engine_finish_stage_one_startup(st) || allow_empty_devices;
 }
 
 namespace {
@@ -517,7 +524,7 @@ bool engine_stage_two(core_state &st, const bool extension_only) {
         return false;
     }
 
-    if (!st.stage_one_started && !engine_finish_stage_one_startup(st)) {
+    if (!engine_finish_stage_one_startup(st)) {
         EKA2L1_LR_LOG(RETRO_LOG_ERROR,
             "[eka2l1-lr] stage two: kernel not started (install firmware first)\n");
         return false;

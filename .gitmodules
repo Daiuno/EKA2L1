@@ -6,7 +6,7 @@
 	url = https://github.com/glfw/glfw
 [submodule "src/external/capstone"]
 	path = src/external/capstone
-	url = https://github.com/aquynh/capstone
+	url = https://github.com/Daiuno/capstone.git
 [submodule "src/external/yaml-cpp"]
 	path = src/external/yaml-cpp
 	url = https://github.com/jbeder/yaml-cpp
@@ -18,7 +18,7 @@
 	url = https://github.com/g-truc/glm
 [submodule "dynarmic"]
 	path = src/external/dynarmic
-	url = https://github.com/EKA2L1/dynarmic
+	url = https://github.com/Daiuno/vita3kDynarmic.git
 [submodule "src/external/fmt"]
 	path = src/external/fmt
 	url = https://github.com/Daiuno/EKA2L1-fmt.git
@@ -84,7 +84,7 @@
 	url = https://github.com/juj/RectangleBinPack
 [submodule "src/external/uvw"]
 	path = src/external/uvw
-	url = https://github.com/skypjack/uvw/
+	url = https://github.com/Daiuno/uvw.git
 [submodule "src/external/re2"]
 	path = src/external/re2
 	url = https://github.com/google/re2
@@ -96,7 +96,7 @@
 	url = https://github.com/Daiuno/EKA2L1-luajit-cmake.git
 [submodule "src/external/ext-boost"]
 	path = src/external/ext-boost
-	url = https://github.com/yuzu-mirror/ext-boost
+	url = https://github.com/Daiuno/ext-boost.git
 [submodule "src/external/luajit-android-src"]
 	path = src/external/luajit-android-src
 	url = https://github.com/luajit/luajit

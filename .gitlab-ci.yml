@@ -52,7 +52,9 @@ libretro-build-tvos-arm64:
     - .libretro-tvos-cmake-arm64
     - .core-defs
   variables:
-    CORE_ARGS: ${BASE_CORE_ARGS}
+    # CMake 4 rejects cmake_minimum_required() < 3.5 (glm and others).
+    # iOS was configured before that removal and does not pass this flag.
+    CORE_ARGS: ${BASE_CORE_ARGS} -DCMAKE_POLICY_VERSION_MINIMUM=3.5
     MINVER: "13.0"
     BUILD_DIR: build/tvos-arm64
   before_script:

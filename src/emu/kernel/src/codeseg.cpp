@@ -368,6 +368,10 @@ namespace eka2l1::kernel {
             return;
         }
 
+        // A process may exit while its detached libraries are queued for reuse.
+        // Remove the intrusive link before freeing any memory owned by the attachment.
+        kern->get_codedump_collector().remove(info);
+
         if (info.data_chunk) {
             if (info.data_chunk->position_access() != kernel::chunk_access::dll_static_data) {
                 kern->destroy(info.data_chunk);

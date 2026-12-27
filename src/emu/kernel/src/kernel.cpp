@@ -786,7 +786,7 @@ namespace eka2l1 {
         auto res = std::lower_bound(obj_map.begin(), obj_map.end(), obj, [&](const auto &lhs, const auto &rhs) { \
             return lhs->unique_id() < rhs->unique_id();                                                          \
         });                                                                                                      \
-        if (res == obj_map.end())                                                                                \
+        if (res == obj_map.end() || res->get() != obj)                                                           \
             return false;                                                                                        \
         (*res)->destroy();                                                                                       \
         obj_map.erase(res);                                                                                      \

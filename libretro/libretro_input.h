@@ -16,6 +16,9 @@ void set_input_descriptors();
 // (same paths as Android).
 void poll_input();
 
+// Dispatch queued events only on the Symbian OS thread.
+void dispatch_pending_input(core_state &st);
+
 // Log WServ readiness after stage_two completes.
 void setup_input_bridge(core_state &st);
 

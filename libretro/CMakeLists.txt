@@ -44,10 +44,20 @@ set(LIBRETRO_CORE_HEADERS
     libretro_screen.h
 )
 
-add_library(eka2l1_libretro MODULE
-    ${LIBRETRO_CORE_SOURCES}
-    ${LIBRETRO_CORE_HEADERS}
-)
+# iOS/tvOS frameworks must be MH_DYLIB (CMake SHARED / -dynamiclib).
+# MODULE is -bundle (MH_BUNDLE): App Store rejects it as a standalone
+# plugin (codes 90210 / 90171 / 90124). macOS RetroArch still wants MODULE.
+if(APPLE AND IOS)
+    add_library(eka2l1_libretro SHARED
+        ${LIBRETRO_CORE_SOURCES}
+        ${LIBRETRO_CORE_HEADERS}
+    )
+else()
+    add_library(eka2l1_libretro MODULE
+        ${LIBRETRO_CORE_SOURCES}
+        ${LIBRETRO_CORE_HEADERS}
+    )
+endif()
 
 # ---------------------------------------------------------------------------
 # iOS-specific sources: JIT permission handshake, Symbian font helpers etc.
@@ -59,9 +69,12 @@ if(APPLE AND IOS)
         "-framework OpenGLES"
         "-framework UIKit"
         "-framework CoreGraphics"
-        "-framework IOKit"
         "-framework CoreFoundation"
     )
+    # IOKit is not in the tvOS SDK. iOS still links it for the JIT probe.
+    if(NOT (CMAKE_SYSTEM_NAME STREQUAL "tvOS" OR TVOS))
+        target_link_libraries(eka2l1_libretro PRIVATE "-framework IOKit")
+    endif()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -180,6 +193,13 @@ set_target_properties(eka2l1_libretro PROPERTIES
 
 if(APPLE)
     set_target_properties(eka2l1_libretro PROPERTIES SUFFIX ".dylib")
+    if(IOS)
+        set_target_properties(eka2l1_libretro PROPERTIES
+            MACOSX_RPATH ON
+            BUILD_WITH_INSTALL_RPATH ON
+            INSTALL_NAME_DIR "@rpath"
+        )
+    endif()
 elseif(WIN32)
     set_target_properties(eka2l1_libretro PROPERTIES SUFFIX ".dll")
 else()

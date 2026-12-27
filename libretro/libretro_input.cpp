@@ -23,6 +23,8 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <mutex>
+#include <vector>
 #include <cstdint>
 
 namespace eka2l1::libretro {
@@ -162,6 +164,19 @@ drivers::input_event make_raw_key_event(const std::uint32_t scancode,
     return evt;
 }
 
+// WServ may take the kernel lock while the OS thread is waiting for a
+// synchronous GL command. Never make the GL thread wait for that lock.
+std::mutex input_mutex;
+std::vector<drivers::input_event> pending_input;
+
+void enqueue_input(const drivers::input_event &evt) {
+    {
+        std::lock_guard<std::mutex> lock(input_mutex);
+        pending_input.push_back(evt);
+    }
+    state().symsys->get_kernel_system()->stop_cores_idling();
+}
+
 void queue_scancode(window_server *winserv, const std::uint32_t scancode,
     const drivers::key_state state) {
     if (!winserv) {
@@ -169,7 +184,7 @@ void queue_scancode(window_server *winserv, const std::uint32_t scancode,
     }
 
     auto evt = make_raw_key_event(scancode, state);
-    winserv->queue_input_from_driver(evt);
+    enqueue_input(evt);
 
     if (!logged_first_key.exchange(true, std::memory_order_relaxed)) {
         EKA2L1_LR_LOG(RETRO_LOG_INFO,
@@ -236,7 +251,7 @@ void queue_touch(window_server *winserv, const int x, const int y, const int z,
     evt.mouse_.button_ = drivers::mouse_button::mouse_button_left;
     evt.mouse_.action_ = action;
     evt.mouse_.raw_screen_pos_ = false;
-    winserv->queue_input_from_driver(evt);
+    enqueue_input(evt);
 
     if (!logged_first_touch.exchange(true, std::memory_order_relaxed)) {
         EKA2L1_LR_LOG(RETRO_LOG_INFO,
@@ -365,7 +380,25 @@ void set_input_descriptors() {
     env_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, (void *)desc);
 }
 
+void dispatch_pending_input(core_state &st) {
+    std::vector<drivers::input_event> events;
+    {
+        std::lock_guard<std::mutex> lock(input_mutex);
+        if (pending_input.empty()) return;
+        events.swap(pending_input);
+    }
+    if (auto *winserv = get_winserv(st)) {
+        for (auto &evt : events) {
+            winserv->queue_input_from_driver(evt);
+        }
+    }
+}
+
 void setup_input_bridge(core_state &st) {
+    {
+        std::lock_guard<std::mutex> lock(input_mutex);
+        pending_input.clear();
+    }
     reset_pointer_state();
     reset_key_state();
 
